@@ -38,12 +38,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends chromium ripgrep
+      # ripgrep from apt; the browser is the runner's own Google Chrome (apt's chromium on Ubuntu is a snap stub that never opens its DevTools port).
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+      - run: echo "ARZENO_BROWSER=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
         env:
-          ARZENO_BROWSER: /usr/bin/chromium
           ARZENO_BROWSER_ARGS: --no-sandbox --disable-gpu --disable-dev-shm-usage
 
   create-release:
