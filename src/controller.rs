@@ -1,0 +1,1993 @@
+//! Port of `agent/ChatController.ts`: the chat of one project. It speaks the page's protocol (`ExtensionMessage` out,
+//! `WebviewMessage` in, both plain JSON), keeps the conversations, asks the user for approvals and runs the agent.
+//!
+//! Messages about a run go to every page open on the project (`subscribe`); the answer to one page's own request goes
+//! to that page only (`reply`).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::run::{Agent, AgentOptions, Approval, ApprovalMeta, Host};
+use crate::agent::shell::BackgroundShells;
+use crate::config::{agent_environment, ServerConfig};
+use crate::provider::{complete, estimate_tokens, ChatRequest, ProviderError};
+use crate::settings::{active_provider, context_window, normalize, output_token_budget, ProviderConfig, SettingsStore};
+use crate::storage::{workspace_id, StateStore};
+
+const EVENTS_KEPT: usize = 300;
+const CONVERSATIONS_KEPT: usize = 30;
+const NEW_CONVERSATION: &str = "New conversation";
+
+/// What every controller of the server shares.
+pub struct AppContext {
+    pub settings: SettingsStore,
+    pub state: StateStore,
+    pub config: Arc<ServerConfig>,
+    pub shells: BackgroundShells,
+    /// Names and folders of the projects, for the project list and the global search.
+    pub projects: Box<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>,
+    pub trusted: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// How the skills catalog is reached (tests replace it).
+    pub store_options: crate::agent::skills::StoreOptions,
+}
+
+pub type Reply = mpsc::UnboundedSender<Value>;
+
+enum Answer {
+    Approval(Approval),
+    Question(Option<String>),
+    Plan(bool, Option<String>),
+}
+
+struct St {
+    settings: Value,
+    conversations: Vec<Value>,
+    active: String,
+    mode: String,
+    status: String,
+    auto_approve: bool,
+    skip_all: bool,
+    session_allows: HashSet<String>,
+    draft: (String, Value),
+    /// Cards the agent waits on, shown again to a page that opens later.
+    pending_prompts: Vec<(String, Value)>,
+}
+
+struct Run {
+    cancel: CancellationToken,
+    started_at: u64,
+    message_index: usize,
+}
+
+struct Inner {
+    name: String,
+    root: PathBuf,
+    workspace_id: String,
+    ctx: Arc<AppContext>,
+    events: broadcast::Sender<Value>,
+    st: Mutex<St>,
+    prompts: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
+    agents: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Agent>>>>,
+    runs: Mutex<HashMap<String, Run>>,
+    guidance: Mutex<HashMap<String, Arc<Mutex<Vec<String>>>>>,
+    /// The settings the MCP servers were started with, and the servers.
+    mcp: tokio::sync::Mutex<(Value, Option<Arc<crate::agent::mcp::McpBridge>>)>,
+    /// Project snapshots taken before each turn: conversation -> message index -> checkpoint.
+    checkpoints: Mutex<HashMap<String, HashMap<usize, String>>>,
+    /// Questions shown in a dialog of the page, waiting for its answer.
+    dialogs: Mutex<HashMap<String, (Value, oneshot::Sender<Value>)>>,
+}
+
+#[derive(Clone)]
+pub struct Controller {
+    inner: Arc<Inner>,
+}
+
+fn now_ms() -> u64 {
+    crate::server::auth::now_ms()
+}
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}-{}-{}", now_ms(), crate::server::auth::random_token(4).replace(['-', '_'], "").to_lowercase())
+}
+
+fn new_conversation() -> Value {
+    json!({ "id": new_id("conversation"), "title": NEW_CONVERSATION, "messages": [], "updatedAt": now_ms(), "events": [] })
+}
+
+/// Thinking is one entry that grows while streaming and is closed (not duplicated) when the final text arrives.
+fn apply_thinking(events: &mut Vec<Value>, content: &str, streaming: bool) {
+    let open = events.iter().rposition(|e| e["type"] == "message" && e["role"] == "thinking" && e["streaming"] == json!(true));
+    let finished = json!({ "type": "message", "role": "thinking", "content": content });
+    let growing = json!({ "type": "message", "role": "thinking", "content": content, "streaming": true });
+    match (streaming, open) {
+        (true, Some(i)) => events[i] = growing,
+        (true, None) => events.push(growing),
+        (false, Some(i)) => events[i] = finished,
+        (false, None) => events.push(finished),
+    }
+}
+
+fn retain(events: &mut Vec<Value>) {
+    if events.len() > EVENTS_KEPT {
+        events.drain(..events.len() - EVENTS_KEPT);
+    }
+}
+
+fn conversation_list(conversations: &[Value]) -> Vec<Value> {
+    conversations.iter().map(|c| json!({ "id": c["id"], "title": c["title"], "updatedAt": c["updatedAt"] })).collect()
+}
+
+fn text(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or("").to_string()
+}
+
+impl Controller {
+    pub fn new(name: String, root: PathBuf, ctx: Arc<AppContext>) -> Self {
+        let workspace_id = workspace_id(&root);
+        let settings = normalize(ctx.settings.read());
+        let mut conversations: Vec<Value> = ctx.state.get(&format!("arzeno.conversations.{workspace_id}")).unwrap_or_default();
+        let wanted: Option<String> = ctx.state.get(&format!("arzeno.activeConversation.{workspace_id}"));
+        if conversations.is_empty() {
+            conversations.push(new_conversation());
+        }
+        let active = wanted.filter(|id| conversations.iter().any(|c| c["id"] == id.as_str())).unwrap_or_else(|| text(conversations.last().unwrap(), "id"));
+        let mode = ctx.state.get::<String>("arzeno.selectedMode").unwrap_or_else(|| "agent".into());
+        let (events, _) = broadcast::channel(1024);
+        let st = St { auto_approve: settings["autoApproveTools"] == json!(true), settings, conversations, active, mode, status: "idle".into(), skip_all: false, session_allows: HashSet::new(), draft: (String::new(), json!([])), pending_prompts: Vec::new() };
+        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), runs: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn is_working(&self) -> bool {
+        !self.inner.runs.lock().unwrap().is_empty()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.inner.root
+    }
+
+    /// The answer of a page to a dialog it was shown.
+    pub fn dialog_answer(&self, id: &str, result: Value) {
+        self.inner.dialog_answer(id, result);
+    }
+
+    /// Selects a conversation to open the next time the page asks (from the global search).
+    pub fn select_conversation(&self, id: &str) -> bool {
+        let found = {
+            let mut st = self.inner.st.lock().unwrap();
+            let exists = st.conversations.iter().any(|c| c["id"] == id);
+            if exists {
+                st.active = id.to_string();
+            }
+            exists
+        };
+        if found {
+            self.inner.persist();
+            self.inner.emit(self.inner.conversation_message());
+            self.inner.emit(self.inner.list_message());
+        }
+        found
+    }
+
+    /// Stops a run when a project goes to the trash or the server shuts down.
+    pub fn stop_all(&self) {
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            if let Some(bridge) = inner.mcp.lock().await.1.take() {
+                bridge.shutdown().await;
+            }
+        });
+        let runs: Vec<CancellationToken> = self.inner.runs.lock().unwrap().values().map(|r| r.cancel.clone()).collect();
+        for token in runs {
+            token.cancel();
+        }
+        self.inner.ctx.shells.kill_owned(&self.inner.workspace_id);
+    }
+
+    /// One message from a page.
+    pub async fn handle(&self, message: Value, reply: &Reply) {
+        let inner = &self.inner;
+        let send = |value: Value| {
+            let _ = reply.send(value);
+        };
+        match message["type"].as_str().unwrap_or("") {
+            "webview-ready" => inner.initial_state(reply),
+            "mode-change" => {
+                let mode = message["mode"].as_str().filter(|m| !m.is_empty()).unwrap_or("agent").to_string();
+                inner.st.lock().unwrap().mode = mode.clone();
+                inner.ctx.state.update("arzeno.selectedMode", json!(mode));
+                inner.emit(inner.context_info());
+            }
+            "workspace-files-request" => send(json!({ "type": "workspace-files", "entries": inner.workspace_files() })),
+            "background-tasks-request" => send(json!({ "type": "background-tasks", "shells": inner.ctx.shells.list() })),
+            "background-shell-kill" => {
+                let _ = inner.ctx.shells.kill(message["id"].as_str().unwrap_or(""));
+                inner.emit(json!({ "type": "background-tasks", "shells": inner.ctx.shells.list() }));
+            }
+            "user-message" => inner.start_run(&message),
+            "draft-change" => {
+                inner.st.lock().unwrap().draft = (text(&message, "content"), message["attachments"].clone());
+            }
+            "agent-guidance" => {
+                let note = text(&message, "content");
+                let active = inner.st.lock().unwrap().active.clone();
+                if !note.trim().is_empty() && inner.runs.lock().unwrap().contains_key(&active) {
+                    inner.guidance_for(&active).lock().unwrap().push(note);
+                }
+            }
+            "new-conversation" => inner.new_conversation(),
+            "select-conversation" => {
+                let id = text(&message, "id");
+                let found = inner.st.lock().unwrap().conversations.iter().any(|c| c["id"] == id.as_str());
+                if found {
+                    inner.st.lock().unwrap().active = id;
+                    inner.persist();
+                    inner.emit(inner.conversation_message());
+                    inner.emit(inner.list_message());
+                    inner.emit(inner.status_message());
+                    inner.emit(inner.work_message());
+                    inner.emit(inner.context_info());
+                }
+            }
+            "delete-conversation" => inner.delete_conversation(&text(&message, "id")),
+            "stop-agent" => inner.stop_active(),
+            "compress-context" => inner.compress().await,
+            "approve" => {
+                if message["scope"] == "session" {
+                    if let Some(key) = message["scopeKey"].as_str().filter(|k| !k.is_empty()) {
+                        inner.st.lock().unwrap().session_allows.insert(key.to_string());
+                    }
+                }
+                inner.answer(&text(&message, "id"), Answer::Approval(Approval { approved: true, feedback: None }));
+            }
+            "reject" => inner.answer(&text(&message, "id"), Answer::Approval(Approval { approved: false, feedback: message["feedback"].as_str().map(str::to_string) })),
+            "question-answer" => inner.answer(&text(&message, "id"), Answer::Question(message["answer"].as_str().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string))),
+            "plan-decision" => inner.answer(&text(&message, "id"), Answer::Plan(message["approved"] == json!(true), message["feedback"].as_str().map(str::to_string))),
+            "skip-all" => {
+                let ids: Vec<String> = {
+                    let mut st = inner.st.lock().unwrap();
+                    st.skip_all = true;
+                    st.pending_prompts.iter().filter(|(_, m)| m["type"] == "approval-request").map(|(id, _)| id.clone()).collect()
+                };
+                for id in ids {
+                    inner.answer(&id, Answer::Approval(Approval { approved: false, feedback: None }));
+                }
+            }
+            "auto-approve-change" => inner.st.lock().unwrap().auto_approve = message["enabled"] == json!(true),
+            "settings-change" => inner.apply_settings(message["settings"].clone()),
+            "test-provider" => inner.test_provider(message["provider"].clone()).await,
+            "list-provider-models" => inner.list_provider_models(message["provider"].clone()).await,
+            "undo-file-change" => inner.undo_change(&message["change"]),
+            "message-action" => {
+                let (role, content) = (text(&message, "role"), text(&message, "content"));
+                match message["action"].as_str() {
+                    Some("delete") => inner.delete_message(&role, &content),
+                    Some("fork") => inner.fork_at(&role, &content),
+                    Some("rewind") => {
+                        // It waits for the user's answer, which arrives as a message of its own.
+                        let inner = inner.clone();
+                        tokio::spawn(async move { inner.rewind_to(&role, &content).await });
+                    }
+                    _ => {}
+                }
+            }
+            "file-change-decision" => inner.decide_change(&message["change"], message["decision"].as_str().unwrap_or("")),
+            "conversation-search" => send(inner.search(&text(&message, "query"))),
+            "refresh-store" => {
+                inner.emit(inner.store_items_message());
+                inner.store_status("Local store loaded. Use the agent to search online skills with search_skills.", false);
+            }
+            kind @ ("install-store-item" | "uninstall-store-item" | "check-store-update" | "update-store-item" | "search-store") => inner.store_action(kind, &message).await,
+            "remove-installed" => inner.remove_installed(&text(&message, "path")),
+            // Desktop and VS Code only, or not available in this server yet: the page copes without an answer.
+            _ => {}
+        }
+    }
+}
+
+impl Inner {
+    fn emit(&self, message: Value) {
+        let _ = self.events.send(message);
+    }
+
+    fn active_id(&self) -> String {
+        self.st.lock().unwrap().active.clone()
+    }
+
+    fn guidance_for(&self, conversation: &str) -> Arc<Mutex<Vec<String>>> {
+        self.guidance.lock().unwrap().entry(conversation.to_string()).or_default().clone()
+    }
+
+    fn with_conversation<R>(&self, id: &str, change: impl FnOnce(&mut Value) -> R) -> Option<R> {
+        let mut st = self.st.lock().unwrap();
+        st.conversations.iter_mut().find(|c| c["id"] == id).map(change)
+    }
+
+    fn persist(&self) {
+        let (list, active) = {
+            let st = self.st.lock().unwrap();
+            let start = st.conversations.len().saturating_sub(CONVERSATIONS_KEPT);
+            (st.conversations[start..].to_vec(), st.active.clone())
+        };
+        self.ctx.state.update(&format!("arzeno.conversations.{}", self.workspace_id), Value::Array(list));
+        self.ctx.state.update(&format!("arzeno.activeConversation.{}", self.workspace_id), json!(active));
+    }
+
+    fn conversation_message(&self) -> Value {
+        let st = self.st.lock().unwrap();
+        let conversation = st.conversations.iter().find(|c| c["id"] == st.active.as_str());
+        json!({ "type": "conversation", "messages": conversation.map(|c| c["messages"].clone()).unwrap_or(json!([])), "events": conversation.map(|c| c["events"].clone()).unwrap_or(json!([])) })
+    }
+
+    fn list_message(&self) -> Value {
+        let st = self.st.lock().unwrap();
+        json!({ "type": "conversation-list", "conversations": conversation_list(&st.conversations), "activeId": st.active })
+    }
+
+    fn status_message(&self) -> Value {
+        let st = self.st.lock().unwrap();
+        let running = self.runs.lock().unwrap().contains_key(&st.active);
+        json!({ "type": "agent-status", "status": if running && st.status == "idle" { "thinking".to_string() } else if running { st.status.clone() } else { "idle".to_string() } })
+    }
+
+    fn work_message(&self) -> Value {
+        let active = self.active_id();
+        let runs = self.runs.lock().unwrap();
+        let run = runs.get(&active);
+        json!({ "type": "conversation-work", "conversationId": active, "messageIndex": run.map(|r| r.message_index as i64).unwrap_or(-1), "active": run.is_some(), "startedAt": run.map(|r| r.started_at) })
+    }
+
+    fn context_info(&self) -> Value {
+        let (settings, messages, mode) = {
+            let st = self.st.lock().unwrap();
+            let messages = st.conversations.iter().find(|c| c["id"] == st.active.as_str()).map(|c| c["messages"].to_string()).unwrap_or_default();
+            (st.settings.clone(), messages, st.mode.clone())
+        };
+        let tools = crate::agent::tools_for_mode(&mode, true);
+        let window = context_window(&settings);
+        let (messages_tokens, tool_tokens, system_tokens) = (estimate_tokens(&messages), estimate_tokens(&Value::Array(tools).to_string()), 2500);
+        json!({ "type": "context-info", "usedTokens": messages_tokens + tool_tokens + system_tokens, "maxTokens": window, "reservedTokens": output_token_budget(window), "messagesTokens": messages_tokens, "toolTokens": tool_tokens, "systemTokens": system_tokens })
+    }
+
+    fn projects_message(&self) -> Value {
+        let working = !self.runs.lock().unwrap().is_empty();
+        let projects: Vec<Value> = (self.ctx.projects)().into_iter().map(|(name, path)| json!({ "name": name, "path": path.to_string_lossy(), "active": name == self.name, "working": name == self.name && working })).collect();
+        json!({ "type": "projects", "projects": projects })
+    }
+
+    fn workspace_files(&self) -> Vec<Value> {
+        let skipped = ["node_modules", ".git", "dist", "out", "build", ".next", "target", "__pycache__", ".venv", "bin", "obj"];
+        walkdir::WalkDir::new(&self.root)
+            .max_depth(6)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !(e.file_type().is_dir() && skipped.contains(&e.file_name().to_string_lossy().as_ref())))
+            .flatten()
+            .filter(|e| e.depth() > 0)
+            .take(2000)
+            .map(|e| json!({ "path": e.path().strip_prefix(&self.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default(), "kind": if e.file_type().is_dir() { "folder" } else { "file" } }))
+            .collect()
+    }
+
+    fn initial_state(&self, reply: &Reply) {
+        let send = |value: Value| {
+            let _ = reply.send(value);
+        };
+        send(json!({ "type": "ready" }));
+        send(json!({ "type": "host-info", "kind": "web", "workspace": self.root.to_string_lossy() }));
+        send(self.projects_message());
+        let (mode, settings, draft, pending) = {
+            let st = self.st.lock().unwrap();
+            (st.mode.clone(), st.settings.clone(), st.draft.clone(), st.pending_prompts.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>())
+        };
+        send(json!({ "type": "selected-mode", "mode": mode }));
+        send(json!({ "type": "settings", "settings": settings }));
+        send(self.conversation_message());
+        send(self.work_message());
+        send(self.status_message());
+        send(json!({ "type": "draft", "content": draft.0, "attachments": if draft.1.is_array() { draft.1 } else { json!([]) } }));
+        send(self.context_info());
+        // The agent is still waiting for these answers: a page that opens later gets the cards again.
+        for card in pending {
+            send(card);
+        }
+        send(self.agents_message());
+        send(self.installed_items_message());
+        send(self.store_items_message());
+        send(json!({ "type": "store-status", "message": "Local store loaded. Use the agent to search online skills with search_skills." }));
+        send(self.list_message());
+        let pending: Vec<Value> = self.dialogs.lock().unwrap().iter().map(|(id, (dialog, _))| json!({ "__srv": { "type": "host-dialog", "id": id, "project": self.name, "dialog": dialog } })).collect();
+        for dialog in pending {
+            send(dialog);
+        }
+    }
+
+    // ===== Conversations =====
+
+    fn new_conversation(&self) {
+        {
+            let mut st = self.st.lock().unwrap();
+            // An empty conversation is reused instead of piling up.
+            let empty = st.conversations.iter().find(|c| c["messages"].as_array().map(Vec::is_empty).unwrap_or(true) && c["title"] == NEW_CONVERSATION).map(|c| text(c, "id"));
+            match empty {
+                Some(id) => st.active = id,
+                None => {
+                    let fresh = new_conversation();
+                    st.active = text(&fresh, "id");
+                    st.conversations.push(fresh);
+                }
+            }
+        }
+        self.persist();
+        for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
+            self.emit(message);
+        }
+    }
+
+    fn delete_conversation(&self, id: &str) {
+        if self.runs.lock().unwrap().contains_key(id) {
+            if let Some(run) = self.runs.lock().unwrap().get(id) {
+                run.cancel.cancel();
+            }
+        }
+        {
+            let mut st = self.st.lock().unwrap();
+            st.conversations.retain(|c| c["id"] != id);
+            if st.conversations.is_empty() {
+                st.conversations.push(new_conversation());
+            }
+            if st.active == id {
+                st.active = text(st.conversations.last().unwrap(), "id");
+            }
+        }
+        self.agents.lock().unwrap().remove(id);
+        self.persist();
+        for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
+            self.emit(message);
+        }
+    }
+
+    fn push_message(&self, conversation: &str, message: Value) {
+        self.with_conversation(conversation, |c| {
+            let mut events = c["events"].as_array().cloned().unwrap_or_default();
+            // A streamed reply is replaced by its final text.
+            if message["role"] == "agent" {
+                if let Some(i) = events.iter().rposition(|e| e["type"] == "message" && e["role"] == "agent" && e["streaming"] == json!(true)) {
+                    events.remove(i);
+                }
+            }
+            let mut event = message.clone();
+            event["type"] = json!("message");
+            events.push(event);
+            retain(&mut events);
+            c["events"] = Value::Array(events);
+            if let Some(messages) = c["messages"].as_array_mut() {
+                messages.push(message.clone());
+            }
+            if c["title"] == NEW_CONVERSATION && message["role"] == "user" {
+                let title: String = text(&message, "content").chars().take(42).collect();
+                if !title.trim().is_empty() {
+                    c["title"] = json!(title);
+                }
+            }
+            c["updatedAt"] = json!(now_ms());
+        });
+    }
+
+    fn push_event(&self, conversation: &str, event: Value) {
+        self.with_conversation(conversation, |c| {
+            let mut events = c["events"].as_array().cloned().unwrap_or_default();
+            events.push(event);
+            retain(&mut events);
+            c["events"] = Value::Array(events);
+            c["updatedAt"] = json!(now_ms());
+        });
+    }
+
+    // ===== Running the agent =====
+
+    fn agent_for(&self, conversation: &str) -> Arc<tokio::sync::Mutex<Agent>> {
+        if let Some(agent) = self.agents.lock().unwrap().get(conversation) {
+            return agent.clone();
+        }
+        let (settings, messages) = {
+            let st = self.st.lock().unwrap();
+            let messages = st.conversations.iter().find(|c| c["id"] == conversation).and_then(|c| c["messages"].as_array().cloned()).unwrap_or_default();
+            (st.settings.clone(), messages)
+        };
+        let config = &self.ctx.config;
+        let options = AgentOptions {
+            env: agent_environment(&config.agent_home, &config.agent_temp),
+            shell_owner: self.workspace_id.clone(),
+            host_name: "the Arzeno web app".into(),
+            reserved_ports: vec![config.port],
+            trusted: (self.ctx.trusted)(&self.name),
+            home: Some(config.agent_home.clone()),
+            retry_base: Duration::from_secs(2),
+            subagent: None,
+            web: Default::default(),
+            store: self.ctx.store_options.clone(),
+            browser_reserved: vec![config.port],
+        };
+        let mut agent = Agent::new(self.root.clone(), settings, options, self.ctx.shells.clone());
+        // The run just started has its prompt in the conversation already: the agent adds it itself.
+        agent.restore(&messages[..messages.len().saturating_sub(1)]);
+        agent.guidance = self.guidance_for(conversation);
+        let agent = Arc::new(tokio::sync::Mutex::new(agent));
+        self.agents.lock().unwrap().insert(conversation.to_string(), agent.clone());
+        agent
+    }
+
+    fn start_run(self: &Arc<Self>, message: &Value) {
+        let conversation = self.active_id();
+        if self.runs.lock().unwrap().contains_key(&conversation) {
+            self.emit(json!({ "type": "error", "message": "Agent is already running." }));
+            return;
+        }
+        let content = text(message, "content");
+        let attachments = message["attachments"].as_array().cloned().unwrap_or_default();
+        let mode = message["mode"].as_str().filter(|m| !m.is_empty()).unwrap_or("agent").to_string();
+        {
+            let mut st = self.st.lock().unwrap();
+            st.skip_all = false;
+            st.draft = (String::new(), json!([]));
+            st.mode = mode.clone();
+            st.status = "thinking".into();
+        }
+        let mut user = json!({ "role": "user", "content": content });
+        if !attachments.is_empty() {
+            user["references"] = Value::Array(attachments.clone());
+        }
+        let index = self.with_conversation(&conversation, |c| c["messages"].as_array().map(Vec::len).unwrap_or(0)).unwrap_or(0);
+        self.push_message(&conversation, user);
+        let cancel = CancellationToken::new();
+        self.runs.lock().unwrap().insert(conversation.clone(), Run { cancel: cancel.clone(), started_at: now_ms(), message_index: index });
+        self.persist();
+        self.emit(self.work_message());
+        self.emit(json!({ "type": "agent-status", "status": "thinking" }));
+        self.emit(self.list_message());
+        self.emit(self.context_info());
+
+        let agent = self.agent_for(&conversation);
+        let me = self.clone();
+        let specialist = crate::agent::specialists::mode_instructions(&mode, &self.root, (self.ctx.trusted)(&self.name), Some(&self.ctx.config.agent_home));
+        tokio::spawn(async move {
+            let host = RunHost { inner: me.clone(), conversation: conversation.clone() };
+            let settings = me.st.lock().unwrap().settings.clone();
+            if let Some(snapshots) = me.snapshots() {
+                if let Some(id) = snapshots.checkpoint(&format!("before message {index}")).await {
+                    me.checkpoints.lock().unwrap().entry(conversation.clone()).or_default().insert(index, id);
+                }
+            }
+            let bridge = me.ensure_mcp().await;
+            {
+                let mut agent = agent.lock().await;
+                agent.update_settings(settings);
+                agent.set_mcp(bridge);
+                agent.run(&content, &mode, &attachments, &specialist, &host, &cancel).await;
+            }
+            // Whatever way the run ended, it is over: the page must not keep showing work.
+            me.runs.lock().unwrap().remove(&conversation);
+            me.finish_run(&conversation);
+        });
+    }
+
+    fn finish_run(&self, conversation: &str) {
+        self.persist();
+        let cleared: Vec<String> = {
+            let mut st = self.st.lock().unwrap();
+            let ids: Vec<String> = st.pending_prompts.iter().map(|(id, _)| id.clone()).collect();
+            st.pending_prompts.clear();
+            if st.active == conversation {
+                st.status = "idle".into();
+            }
+            ids
+        };
+        for id in cleared {
+            self.prompts.lock().unwrap().remove(&id);
+        }
+        if self.active_id() == conversation {
+            self.emit(json!({ "type": "agent-status", "status": if self.st.lock().unwrap().status == "error" { "error" } else { "idle" } }));
+        }
+        self.emit(json!({ "type": "conversation-work", "conversationId": conversation, "messageIndex": -1, "active": false }));
+        self.emit(self.context_info());
+        self.emit(json!({ "type": "background-tasks", "shells": self.ctx.shells.list() }));
+        self.emit(self.projects_message());
+    }
+
+    fn stop_active(&self) {
+        let active = self.active_id();
+        if let Some(run) = self.runs.lock().unwrap().get(&active) {
+            run.cancel.cancel();
+        }
+        // Whoever the agent waits for will not answer now.
+        let waiting: Vec<(String, Value)> = std::mem::take(&mut self.st.lock().unwrap().pending_prompts);
+        for (id, card) in waiting {
+            let answer = match card["type"].as_str() {
+                Some("question-request") => Answer::Question(None),
+                Some("plan-request") => Answer::Plan(false, None),
+                _ => Answer::Approval(Approval::default()),
+            };
+            if let Some(tx) = self.prompts.lock().unwrap().remove(&id) {
+                let _ = tx.send(answer);
+            }
+        }
+        self.ctx.shells.kill_owned(&self.workspace_id);
+        self.emit(json!({ "type": "prompts-cancelled" }));
+        self.emit(json!({ "type": "background-tasks", "shells": self.ctx.shells.list() }));
+    }
+
+    fn answer(&self, id: &str, answer: Answer) {
+        self.st.lock().unwrap().pending_prompts.retain(|(p, _)| p != id);
+        if let Some(tx) = self.prompts.lock().unwrap().remove(id) {
+            let _ = tx.send(answer);
+        }
+    }
+
+    async fn compress(&self) {
+        let active = self.active_id();
+        if self.runs.lock().unwrap().contains_key(&active) {
+            return;
+        }
+        let agent = self.agent_for(&active);
+        self.emit(json!({ "type": "agent-status", "status": "thinking" }));
+        let budget = {
+            let st = self.st.lock().unwrap();
+            (context_window(&st.settings) / 4).max(2000)
+        };
+        let done = agent.lock().await.compact(budget);
+        if let Some(note) = &done {
+            self.emit(json!({ "type": "agent-message", "role": "thinking", "content": note }));
+        }
+        self.emit(json!({ "type": "tool-log", "tool": "context", "content": if done.is_some() { "Context compressed. Recent messages were kept." } else { "Context is already compact." } }));
+        self.emit(json!({ "type": "agent-status", "status": "idle" }));
+        self.emit(self.context_info());
+    }
+
+    // ===== Settings and providers =====
+
+    fn apply_settings(&self, settings: Value) {
+        if !settings.is_object() {
+            return;
+        }
+        let settings = normalize(settings);
+        if let Err(error) = self.ctx.settings.write(&settings) {
+            self.emit(json!({ "type": "error", "message": format!("Could not save settings: {error}") }));
+            return;
+        }
+        let fresh = normalize(self.ctx.settings.read());
+        {
+            let mut st = self.st.lock().unwrap();
+            st.auto_approve = fresh["autoApproveTools"] == json!(true);
+            st.settings = fresh.clone();
+        }
+        self.emit(json!({ "type": "settings", "settings": fresh }));
+        self.emit(self.context_info());
+    }
+
+    fn provider_of(provider: &Value) -> ProviderConfig {
+        let one = json!({ "providers": [provider], "activeProviderId": provider["id"] });
+        active_provider(&one).unwrap_or(ProviderConfig { id: String::new(), name: String::new(), kind: String::new(), base_url: String::new(), model: String::new(), api_key: String::new() })
+    }
+
+    async fn test_provider(&self, provider: Value) {
+        let config = Self::provider_of(&provider);
+        let status = |state: &str, message: String| self.emit(json!({ "type": "provider-status", "providerId": config.id, "state": state, "message": message }));
+        status("loading", "Connecting...".into());
+        let request = ChatRequest { messages: vec![json!({ "role": "user", "content": "Reply with the single word: ok" })], max_tokens: Some(16), ..Default::default() };
+        let result = complete(&reqwest::Client::new(), &config, &request, true, Duration::from_secs(30), &CancellationToken::new(), &mut |_| {}).await;
+        match result {
+            Ok(done) => status("ok", format!("Connected to {}{}", config.model, if done.content.trim().is_empty() { String::new() } else { format!(": {}", done.content.trim().chars().take(60).collect::<String>()) })),
+            Err(ProviderError::Cancelled) => status("error", "Stopped.".into()),
+            Err(error) => status("error", error.to_string()),
+        }
+    }
+
+    async fn list_provider_models(&self, provider: Value) {
+        let config = Self::provider_of(&provider);
+        let config = ProviderConfig { base_url: crate::provider::effective_base_url(&config), ..config };
+        let answer = |models: Vec<Value>, error: Option<String>| self.emit(json!({ "type": "provider-models", "providerId": config.id, "models": models, "error": error }));
+        let anthropic = config.kind == "Anthropic";
+        let url = if anthropic { crate::provider::anthropic_url(&config.base_url, "models") } else { format!("{}/models", config.base_url.trim().trim_end_matches('/')) };
+        let mut request = reqwest::Client::new().get(url).timeout(Duration::from_secs(20));
+        if anthropic {
+            request = request.header("anthropic-version", "2023-06-01").header("x-api-key", &config.api_key);
+        } else if !config.api_key.is_empty() {
+            request = request.bearer_auth(&config.api_key);
+        }
+        let response = match request.send().await {
+            Ok(r) => r,
+            Err(e) => return answer(Vec::new(), Some(format!("Could not reach {}: {e}", config.base_url))),
+        };
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return answer(Vec::new(), Some(body["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("The server answered {status}."))));
+        }
+        let models: Vec<Value> = body["data"]
+            .as_array()
+            .or_else(|| body["models"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let id = m["id"].as_str().or_else(|| m["name"].as_str())?;
+                let context = m["context_length"].as_u64().or_else(|| m["max_input_tokens"].as_u64()).or_else(|| m["max_model_len"].as_u64()).or_else(|| m["meta"]["n_ctx_train"].as_u64()).or_else(|| m["max_context_length"].as_u64());
+                Some(json!({ "id": id, "contextLength": context }))
+            })
+            .collect();
+        let mut models = models;
+        if anthropic {
+            models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        }
+        answer(models, None);
+    }
+
+    // ===== Changes made by the agent =====
+
+    /// Puts a file back as the agent's change found it; never outside the project.
+    fn restore_change(&self, change: &Value) -> Result<(), String> {
+        let path = text(change, "filePath");
+        {
+            let target = self.root.join(path.replace('\\', "/"));
+            let allowed = crate::server::file_service::FileService::default().resolve(&self.root, &path).map_err(|e| e.message)?;
+            if allowed != target && allowed.canonicalize().ok() != target.canonicalize().ok() {
+                return Err("That path is outside the project.".into());
+            }
+            if change["created"] == json!(true) {
+                if allowed.exists() {
+                    std::fs::remove_file(&allowed).map_err(|e| e.to_string())?;
+                }
+            } else {
+                if let Some(parent) = allowed.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&allowed, text(change, "oldContent")).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+    }
+
+    fn undo_change(&self, change: &Value) {
+        let path = text(change, "filePath");
+        match self.restore_change(change) {
+            Ok(()) => self.decide_change(change, "undone"),
+            Err(error) => self.emit(json!({ "type": "error", "message": format!("Could not undo the change to {path}: {error}") })),
+        }
+    }
+
+    fn decide_change(&self, change: &Value, decision: &str) {
+        if !matches!(decision, "kept" | "skipped" | "undone") {
+            return;
+        }
+        let active = self.active_id();
+        self.with_conversation(&active, |c| {
+            if let Some(events) = c["events"].as_array_mut() {
+                if let Some(event) = events.iter_mut().rev().find(|e| e["type"] == "file-change" && e["change"]["filePath"] == change["filePath"] && e["decision"].is_null()) {
+                    event["decision"] = json!(decision);
+                }
+            }
+        });
+        self.persist();
+    }
+
+    // ===== Search =====
+
+    fn search(&self, query: &str) -> Value {
+        let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let (mut results, mut summaries) = (Vec::new(), Vec::new());
+        for (name, path) in (self.ctx.projects)() {
+            let id = workspace_id(&path);
+            let stored: Vec<Value> = self.ctx.state.get(&format!("arzeno.conversations.{id}")).unwrap_or_default();
+            let named = !words.is_empty() && words.iter().all(|w| name.to_lowercase().contains(w));
+            let mut count = 0;
+            for conversation in &stored {
+                if conversation["messages"].as_array().map(Vec::is_empty).unwrap_or(true) {
+                    continue;
+                }
+                count += 1;
+                if words.is_empty() {
+                    continue;
+                }
+                let title = text(conversation, "title");
+                let in_title = words.iter().all(|w| title.to_lowercase().contains(w));
+                let matching: Vec<&Value> = conversation["messages"].as_array().into_iter().flatten().filter(|m| words.iter().any(|w| text(m, "content").to_lowercase().contains(w))).collect();
+                if !in_title && matching.is_empty() {
+                    continue;
+                }
+                let snippet = matching.first().map(|m| text(m, "content").chars().take(160).collect::<String>());
+                results.push(json!({
+                    "workspaceId": id, "projectName": name, "projectPath": path.to_string_lossy(), "conversationId": conversation["id"], "title": title,
+                    "updatedAt": conversation["updatedAt"], "messageCount": conversation["messages"].as_array().map(Vec::len).unwrap_or(0),
+                    "matchIn": if in_title { "title" } else { "text" }, "matches": matching.len(), "snippet": snippet, "snippetRole": matching.first().map(|m| m["role"].clone())
+                }));
+            }
+            let updated = stored.iter().filter_map(|c| c["updatedAt"].as_u64()).max().unwrap_or(0);
+            if count > 0 || named || words.is_empty() {
+                summaries.push(json!({ "workspaceId": id, "name": name, "path": path.to_string_lossy(), "conversations": count, "updatedAt": updated, "open": true, "active": name == self.name, "working": false, "exists": path.exists() }));
+            }
+        }
+        results.sort_by(|a, b| b["updatedAt"].as_u64().cmp(&a["updatedAt"].as_u64()));
+        results.truncate(50);
+        json!({ "type": "conversation-search-results", "query": query, "results": results, "projects": summaries })
+    }
+
+    // ===== Actions on one message =====
+
+    /// A question to the user in a dialog of the page (the srv channel's `host-dialog`); true when they confirmed.
+    async fn confirm(&self, message: &str, detail: &str, action: &str) -> bool {
+        let id = new_id("dialog");
+        let dialog = json!({ "kind": "confirm", "message": message, "detail": detail, "action": action });
+        let (tx, rx) = oneshot::channel();
+        self.dialogs.lock().unwrap().insert(id.clone(), (dialog.clone(), tx));
+        self.emit(json!({ "__srv": { "type": "host-dialog", "id": id, "project": self.name, "dialog": dialog } }));
+        let answer = rx.await.unwrap_or(Value::Null);
+        self.dialogs.lock().unwrap().remove(&id);
+        self.emit(json!({ "__srv": { "type": "host-dialog-closed", "id": id } }));
+        answer == json!(true)
+    }
+
+    fn dialog_answer(&self, id: &str, result: Value) {
+        if let Some((_, tx)) = self.dialogs.lock().unwrap().remove(id) {
+            let _ = tx.send(result);
+        }
+    }
+
+    fn after_edit(&self, conversation: &str) {
+        self.agents.lock().unwrap().remove(conversation);
+        self.persist();
+        for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
+            self.emit(message);
+        }
+    }
+
+    /// The first message of the open conversation with this role and text.
+    fn find_message(&self, role: &str, content: &str) -> Option<(String, usize)> {
+        let st = self.st.lock().unwrap();
+        let conversation = st.conversations.iter().find(|c| c["id"] == st.active.as_str())?;
+        let index = conversation["messages"].as_array()?.iter().position(|m| m["role"] == role && m["content"].as_str().map(str::trim) == Some(content.trim()))?;
+        Some((st.active.clone(), index))
+    }
+
+    fn delete_message(&self, role: &str, content: &str) {
+        let Some((id, index)) = self.find_message(role, content) else { return };
+        self.with_conversation(&id, |c| {
+            if let Some(messages) = c["messages"].as_array_mut() {
+                messages.remove(index);
+            }
+            // As in the TypeScript chat: every entry with that role and text goes from the timeline.
+            if let Some(events) = c["events"].as_array_mut() {
+                events.retain(|e| !(e["type"] == "message" && e["role"] == role && e["content"].as_str().map(str::trim) == Some(content.trim())));
+            }
+        });
+        self.after_edit(&id);
+    }
+
+    /// A copy of the conversation up to and including the message, opened in place of this one (a run in the old one goes on).
+    fn fork_at(&self, role: &str, content: &str) {
+        let Some((id, index)) = self.find_message(role, content) else { return };
+        let fork = {
+            let mut st = self.st.lock().unwrap();
+            let Some(source) = st.conversations.iter().find(|c| c["id"] == id.as_str()).cloned() else { return };
+            let mut seen = 0;
+            let events: Vec<Value> = source["events"].as_array().into_iter().flatten().filter(|e| {
+                if e["type"] == "message" && e["role"] != "thinking" {
+                    seen += 1;
+                }
+                seen <= index + 1
+            }).cloned().collect();
+            let mut fork = new_conversation();
+            fork["title"] = json!(format!("Fork of {}", source["title"].as_str().unwrap_or("conversation")));
+            fork["messages"] = Value::Array(source["messages"].as_array().map(|m| m[..=index].to_vec()).unwrap_or_default());
+            fork["events"] = Value::Array(events);
+            st.active = text(&fork, "id");
+            st.conversations.push(fork.clone());
+            fork
+        };
+        self.after_edit(&text(&fork, "id"));
+    }
+
+    /// Goes back to the moment before message `index`: the messages from it on are removed and the files the agent changed
+    /// after that point are put back (the diffs it recorded are applied in reverse, and the checkpoint covers what commands did).
+    async fn rewind_to(&self, role: &str, content: &str) {
+        let Some((id, index)) = self.find_message(role, content) else { return };
+        if !self.runs.lock().unwrap().is_empty() {
+            self.emit(json!({ "type": "agent-message", "role": "agent", "content": "Stop the agent before rewinding the conversation." }));
+            return;
+        }
+        let (events, total) = self.with_conversation(&id, |c| (c["events"].as_array().cloned().unwrap_or_default(), c["messages"].as_array().map(Vec::len).unwrap_or(0))).unwrap_or_default();
+        let mut seen = 0;
+        let mut cut = events.len();
+        for (position, event) in events.iter().enumerate() {
+            if event["type"] == "message" && event["role"] != "thinking" {
+                if seen == index {
+                    cut = position;
+                    break;
+                }
+                seen += 1;
+            }
+        }
+        let changes: Vec<Value> = events[cut..].iter().filter(|e| e["type"] == "file-change" && e["decision"] != "undone").map(|e| e["change"].clone()).collect();
+        let mut files: Vec<String> = Vec::new();
+        for change in &changes {
+            let path = text(change, "filePath");
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        let removed = total - index;
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let mut detail = format!("{removed} message{} will be removed{}.", plural(removed), if files.is_empty() { String::new() } else { format!(" and {} file{} changed since then will be restored: {}", files.len(), plural(files.len()), files.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) });
+        let checkpoint = self.checkpoints.lock().unwrap().get(&id).and_then(|m| m.get(&index)).cloned();
+        let snapshots = self.snapshots();
+        let shell = match (&checkpoint, &snapshots) {
+            (Some(cp), Some(s)) => s.changed_since(cp).await.map(|c| c.restore.len() + c.remove.len()).unwrap_or(0),
+            _ => 0,
+        };
+        if shell > 0 {
+            detail = format!("{detail} In total {shell} file{} in the project differ from before this message (including changes made by commands) and will be put back.", plural(shell));
+        }
+        if !self.confirm("Rewind the conversation to before this message?", &detail, "Rewind").await {
+            return;
+        }
+        for change in changes.iter().rev() {
+            if let Err(error) = self.restore_change(change) {
+                self.emit(json!({ "type": "error", "message": format!("Could not restore {}: {error}", text(change, "filePath")) }));
+            }
+        }
+        if let (Some(cp), Some(s), true) = (&checkpoint, &snapshots, shell > 0) {
+            s.restore(cp).await;
+        }
+        self.with_conversation(&id, |c| {
+            if let Some(messages) = c["messages"].as_array_mut() {
+                messages.truncate(index);
+            }
+            if let Some(events) = c["events"].as_array_mut() {
+                events.truncate(cut);
+            }
+        });
+        self.checkpoints.lock().unwrap().entry(id.clone()).and_modify(|m| m.retain(|i, _| *i < index));
+        self.after_edit(&id);
+    }
+
+    fn snapshots(&self) -> Option<crate::agent::snapshots::TurnSnapshots> {
+        (self.st.lock().unwrap().settings["turnSnapshots"] != json!(false)).then(|| crate::agent::snapshots::TurnSnapshots::new(&self.root, &self.ctx.config.agent_home.join(".arzeno").join("snapshots")))
+    }
+
+    // ===== Skills and MCP =====
+
+    fn agent_store(&self) -> crate::agent::skills::AgentStore {
+        crate::agent::skills::AgentStore::new(self.ctx.config.agent_home.clone(), self.ctx.store_options.clone())
+    }
+
+    fn store_items_message(&self) -> Value {
+        json!({ "type": "store-items", "items": self.agent_store().list().iter().map(|i| i.to_json()).collect::<Vec<_>>() })
+    }
+
+    fn agents_message(&self) -> Value {
+        let agents: Vec<Value> = crate::agent::specialists::list_agents(&self.root, (self.ctx.trusted)(&self.name), Some(&self.ctx.config.agent_home)).into_iter().map(|mut a| { a.as_object_mut().map(|m| m.retain(|k, _| k != "path")); a }).collect();
+        json!({ "type": "custom-agents", "agents": agents })
+    }
+
+    fn installed_items_message(&self) -> Value {
+        let items: Vec<Value> = crate::agent::skills::list_installed(&self.ctx.config.agent_home, Some(&self.root)).iter().map(|e| e.to_json()).collect();
+        json!({ "type": "installed-items", "items": items })
+    }
+
+    fn store_status(&self, message: impl Into<String>, error: bool) {
+        self.emit(json!({ "type": "store-status", "message": message.into(), "error": error }));
+    }
+
+    async fn store_action(&self, kind: &str, message: &Value) {
+        let id = text(message, "id");
+        match kind {
+            "install-store-item" => {
+                self.store_status("Installing store item...", false);
+                match self.agent_store().install(&id).await {
+                    Ok(item) => {
+                        self.store_status(format!("{} installed in ~/.arzeno/{}.", item.name, if item.kind == "skill" { "skills" } else { "agents" }), false);
+                        self.emit(self.store_items_message());
+                        self.emit(self.installed_items_message());
+                        self.emit(self.agents_message());
+                    }
+                    Err(error) => self.store_status(format!("Could not install store item: {error}"), true),
+                }
+            }
+            "uninstall-store-item" => match self.agent_store().uninstall(&id).await {
+                Ok(removed) => {
+                    self.store_status(if removed { "Store item uninstalled." } else { "Store item was not installed." }, false);
+                    self.emit(self.store_items_message());
+                    self.emit(self.installed_items_message());
+                        self.emit(self.agents_message());
+                }
+                Err(error) => self.store_status(format!("Could not uninstall store item: {error}"), true),
+            },
+            "check-store-update" => {
+                self.store_status("Checking the online skill version...", false);
+                match self.agent_store().check_for_update(&id).await {
+                    Ok((installed, newer)) => {
+                        self.emit(json!({ "type": "store-update-status", "id": id, "installed": installed, "updateAvailable": newer }));
+                        self.store_status(if !installed { "Skill is not installed locally." } else if newer { "A newer online version is available." } else { "The installed skill is up to date." }, false);
+                    }
+                    Err(error) => self.store_status(format!("Could not check for updates: {error}"), true),
+                }
+            }
+            "update-store-item" => {
+                self.store_status("Checking before update...", false);
+                match self.agent_store().update(&id).await {
+                    Ok(None) => {
+                        self.store_status("The installed skill is already up to date.", false);
+                        self.emit(json!({ "type": "store-update-status", "id": id, "installed": true, "updateAvailable": false }));
+                    }
+                    Ok(Some(item)) => {
+                        self.store_status(format!("{} updated in ~/.arzeno/skills.", item.name), false);
+                        self.emit(json!({ "type": "store-update-status", "id": id, "installed": true, "updateAvailable": false }));
+                    }
+                    Err(error) => self.store_status(format!("Could not update skill: {error}"), true),
+                }
+            }
+            _ => {
+                let query = text(message, "query");
+                self.store_status(format!("Searching online skills for \"{}\"...", query.trim()), false);
+                match self.agent_store().search(&query).await {
+                    Ok(items) => {
+                        self.emit(json!({ "type": "store-items", "items": items.iter().map(|i| i.to_json()).collect::<Vec<_>>() }));
+                        self.store_status(if items.is_empty() { "No online skills matched that search.".to_string() } else { format!("{} online skill(s) found.", items.len()) }, false);
+                    }
+                    Err(error) => self.store_status(error, true),
+                }
+            }
+        }
+    }
+
+    fn remove_installed(&self, path: &str) {
+        let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match crate::agent::skills::remove_installed(Path::new(path), &self.ctx.config.agent_home, Some(&self.root)) {
+            Ok(()) => self.store_status(format!("Removed {name}."), false),
+            Err(error) => self.store_status(format!("Could not remove: {error}"), true),
+        }
+        self.emit(self.installed_items_message());
+                        self.emit(self.agents_message());
+    }
+
+    /// The MCP servers of the settings, started when a run needs them and started again when the settings changed.
+    async fn ensure_mcp(&self) -> Option<Arc<crate::agent::mcp::McpBridge>> {
+        let wanted: Vec<Value> = self.st.lock().unwrap().settings["mcpServers"].as_array().into_iter().flatten().filter(|s| s["enabled"] != json!(false)).cloned().collect();
+        let mut current = self.mcp.lock().await;
+        if wanted.is_empty() {
+            if let Some(old) = current.1.take() {
+                old.shutdown().await;
+            }
+            current.0 = Value::Null;
+            return None;
+        }
+        let key = Value::Array(wanted.clone());
+        if let (true, Some(bridge)) = (current.0 == key, &current.1) {
+            return Some(bridge.clone());
+        }
+        if let Some(old) = current.1.take() {
+            old.shutdown().await;
+        }
+        let config = &self.ctx.config;
+        let env = agent_environment(&config.agent_home, &config.agent_temp);
+        let bridge = Arc::new(crate::agent::mcp::McpBridge::start(&wanted, &env, &self.root, &crate::agent::builtin_tool_names()).await);
+        for failure in &bridge.failures {
+            self.emit(json!({ "type": "tool-log", "tool": "mcp", "content": format!("\u{26a0} MCP server not available: {failure}") }));
+        }
+        *current = (key, Some(bridge.clone()));
+        Some(bridge)
+    }
+
+    // ===== Approvals =====
+
+    /// Rules the user set in Settings: `{ tool, matcher?, decision }`; a `deny` wins over everything.
+    fn rule_for(&self, tool: &str, parameters: &Value) -> Option<String> {
+        let settings = self.st.lock().unwrap().settings.clone();
+        let subject = [parameters["command"].as_str(), parameters["file_path"].as_str(), parameters["path"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let mut found: Option<String> = None;
+        for rule in settings["permissionRules"].as_array().into_iter().flatten() {
+            let tool_ok = rule["tool"].as_str().map(|t| t == "*" || t == tool).unwrap_or(false);
+            let matcher_ok = match rule["matcher"].as_str().filter(|m| !m.is_empty()) {
+                Some(m) => regex::Regex::new(m).map(|r| r.is_match(&subject)).unwrap_or_else(|_| subject.contains(m)),
+                None => true,
+            };
+            if !(tool_ok && matcher_ok) {
+                continue;
+            }
+            match rule["decision"].as_str() {
+                Some("deny") => return Some("deny".into()),
+                Some(d) if found.is_none() || d == "ask" => found = Some(d.to_string()),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    async fn decide_approval(&self, conversation: &str, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval {
+        let yes = Approval { approved: true, feedback: None };
+        let no = Approval::default();
+        if self.active_id() != conversation && !self.runs.lock().unwrap().contains_key(conversation) {
+            return no;
+        }
+        let rule = self.rule_for(tool, parameters);
+        if rule.as_deref() == Some("deny") {
+            return no;
+        }
+        if meta.read_only {
+            return yes;
+        }
+        // Deleting files always asks, even with auto-approve on.
+        let always_ask = tool == "delete_file" || tool == "install_skill";
+        let (auto, skip_all, allowed) = {
+            let st = self.st.lock().unwrap();
+            (st.auto_approve, st.skip_all, meta.scope.as_ref().map(|(key, _)| st.session_allows.contains(key)).unwrap_or(false))
+        };
+        if !always_ask {
+            if auto || rule.as_deref() == Some("allow") || allowed {
+                return yes;
+            }
+            if skip_all {
+                return no;
+            }
+        }
+        let id = new_id("tool-approval");
+        let card = json!({
+            "type": "approval-request", "id": id,
+            "fileName": meta.preview.as_ref().and_then(|p| p["filePath"].as_str()).unwrap_or(tool),
+            "oldContent": meta.preview.as_ref().and_then(|p| p["oldContent"].as_str()).unwrap_or(""),
+            "newContent": meta.preview.as_ref().and_then(|p| p["newContent"].as_str()).unwrap_or(""),
+            "hasPreview": meta.preview.is_some(),
+            "created": meta.preview.as_ref().map(|p| p["created"] == json!(true)).unwrap_or(false),
+            "toolName": tool,
+            "parameters": if tool == "run_terminal" { json!({ "command": parameters["command"], "description": parameters["description"], "cwd": parameters["cwd"] }) } else { Value::Null },
+            "scopeKey": meta.scope.as_ref().map(|s| s.0.clone()), "scopeLabel": meta.scope.as_ref().map(|s| s.1.clone()),
+            "description": if meta.description.is_empty() { "No parameters".to_string() } else { meta.description.clone() }
+        });
+        match self.ask(&id, card).await {
+            Answer::Approval(approval) => approval,
+            _ => no,
+        }
+    }
+
+    /// Shows a card and waits for the page's answer.
+    async fn ask(&self, id: &str, card: Value) -> Answer {
+        let (tx, rx) = oneshot::channel();
+        self.prompts.lock().unwrap().insert(id.to_string(), tx);
+        self.st.lock().unwrap().pending_prompts.push((id.to_string(), card.clone()));
+        self.emit(card);
+        rx.await.unwrap_or(Answer::Approval(Approval::default()))
+    }
+}
+
+/// The agent's window to the page while one request runs.
+struct RunHost {
+    inner: Arc<Inner>,
+    conversation: String,
+}
+
+impl RunHost {
+    fn visible(&self) -> bool {
+        self.inner.active_id() == self.conversation
+    }
+}
+
+#[async_trait]
+impl Host for RunHost {
+    fn agent_message(&self, content: &str, streaming: bool, metrics: Option<&Value>) {
+        if self.visible() {
+            self.inner.emit(json!({ "type": "agent-message", "role": "agent", "content": content, "streaming": streaming, "metrics": metrics }));
+        }
+        if streaming {
+            self.inner.with_conversation(&self.conversation, |c| {
+                let mut events = c["events"].as_array().cloned().unwrap_or_default();
+                let live = json!({ "type": "message", "role": "agent", "content": content, "streaming": true });
+                match events.iter().rposition(|e| e["type"] == "message" && e["role"] == "agent" && e["streaming"] == json!(true)) {
+                    Some(i) => events[i] = live,
+                    None => events.push(live),
+                }
+                c["events"] = Value::Array(events);
+            });
+        } else {
+            let mut message = json!({ "role": "agent", "content": content });
+            if let Some(m) = metrics {
+                message["metrics"] = m.clone();
+            }
+            self.inner.push_message(&self.conversation, message);
+            self.inner.persist();
+            if self.visible() {
+                self.inner.emit(self.inner.context_info());
+                self.inner.emit(self.inner.list_message());
+            }
+        }
+    }
+
+    fn thinking(&self, content: &str, streaming: bool) {
+        if self.visible() {
+            self.inner.emit(json!({ "type": "agent-message", "role": "thinking", "content": content, "streaming": streaming }));
+        }
+        self.inner.with_conversation(&self.conversation, |c| {
+            let mut events = c["events"].as_array().cloned().unwrap_or_default();
+            apply_thinking(&mut events, content, streaming);
+            retain(&mut events);
+            c["events"] = Value::Array(events);
+        });
+        if !streaming {
+            self.inner.persist();
+        }
+    }
+
+    fn tool_progress(&self, progress: Option<Value>) {
+        if self.visible() {
+            self.inner.emit(match progress {
+                Some(p) => json!({ "type": "tool-progress", "progress": p }),
+                None => json!({ "type": "tool-progress" }),
+            });
+        }
+    }
+
+    fn tool_log(&self, tool: &str, content: &str, file_path: Option<&str>) {
+        // The "Executing..." placeholder is not shown: the result replaces it.
+        if content.trim() == "Executing..." {
+            return;
+        }
+        let shown = match file_path {
+            Some(path) => format!("FILE_PATH: {path}\n{content}"),
+            None => content.to_string(),
+        };
+        self.inner.push_event(&self.conversation, json!({ "type": "tool", "tool": tool, "content": shown }));
+        if self.visible() {
+            self.inner.emit(json!({ "type": "tool-log", "tool": tool, "content": shown }));
+            self.inner.emit(self.inner.context_info());
+        }
+    }
+
+    fn file_change(&self, change: &Value) {
+        self.inner.push_event(&self.conversation, json!({ "type": "file-change", "change": change }));
+        if self.visible() {
+            self.inner.emit(json!({ "type": "file-change", "change": change }));
+        }
+    }
+
+    fn status(&self, status: &str) {
+        if self.visible() {
+            self.inner.st.lock().unwrap().status = status.to_string();
+            self.inner.emit(json!({ "type": "agent-status", "status": status }));
+        }
+    }
+
+    fn error(&self, message: &str) {
+        if self.visible() {
+            self.inner.emit(json!({ "type": "error", "message": message }));
+        } else {
+            self.inner.push_message(&self.conversation, json!({ "role": "agent", "content": format!("⚠ {message}") }));
+        }
+    }
+
+    fn metrics(&self, metrics: &Value) {
+        if self.visible() {
+            self.inner.emit(json!({ "type": "generation-metrics", "metrics": metrics }));
+        }
+    }
+
+    fn mode_changed(&self, mode: &str) {
+        if self.visible() {
+            self.inner.st.lock().unwrap().mode = mode.to_string();
+            self.inner.ctx.state.update("arzeno.selectedMode", json!(mode));
+            self.inner.emit(json!({ "type": "selected-mode", "mode": mode }));
+        }
+    }
+
+    async fn approve(&self, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval {
+        self.inner.decide_approval(&self.conversation, tool, parameters, meta).await
+    }
+
+    async fn ask_user(&self, question: &str, options: &[Value], multi_select: bool) -> Option<String> {
+        if !self.visible() {
+            return None;
+        }
+        let id = new_id("question");
+        let card = json!({ "type": "question-request", "id": id, "question": question, "options": options, "multiSelect": multi_select });
+        match self.inner.ask(&id, card).await {
+            Answer::Question(answer) => answer,
+            _ => None,
+        }
+    }
+
+    async fn plan_approval(&self, plan: &str) -> (bool, Option<String>) {
+        if !self.visible() {
+            return (false, None);
+        }
+        let id = new_id("plan");
+        match self.inner.ask(&id, json!({ "type": "plan-request", "id": id, "plan": plan })).await {
+            Answer::Plan(approved, feedback) => (approved, feedback),
+            _ => (false, None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::run::tests::{fake_server, text_reply, tool_reply};
+    use crate::secrets::Secrets;
+
+    struct Rig {
+        controller: Controller,
+        events: broadcast::Receiver<Value>,
+        root: PathBuf,
+        ctx: Arc<AppContext>,
+    }
+
+    fn rig(name: &str, base: &str) -> Rig {
+        rig_with(name, base, Default::default())
+    }
+
+    fn rig_with(name: &str, base: &str, store: crate::agent::skills::StoreOptions) -> Rig {
+        let dir = std::env::temp_dir().join(format!("arzeno-ctl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("projects").join("demo");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = crate::config::test_config(name);
+        config.data_dir = dir.join("data");
+        config.agent_home = dir.join("home");
+        config.agent_temp = dir.join("tmp");
+        let state = StateStore::open(&config.data_dir);
+        let secrets = Secrets::open(&config.data_dir, None).unwrap();
+        let settings = SettingsStore::new(state.clone(), secrets);
+        let mut stored = crate::settings::default_settings();
+        stored["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "m", "apiKey": "key-1" }]);
+        stored["activeProviderId"] = json!("fake");
+        settings.write(&stored).unwrap();
+        let projects_root = dir.join("projects");
+        let ctx = Arc::new(AppContext {
+            settings,
+            state,
+            config: Arc::new(config),
+            shells: BackgroundShells::default(),
+            projects: Box::new(move || vec![("demo".to_string(), projects_root.join("demo"))]),
+            trusted: Box::new(|_| true),
+            store_options: store,
+        });
+        let controller = Controller::new("demo".into(), root.clone(), ctx.clone());
+        let events = controller.subscribe();
+        Rig { controller, events, root, ctx }
+    }
+
+    async fn drain(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<Value> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut out = Vec::new();
+        while let Ok(v) = rx.try_recv() {
+            out.push(v);
+        }
+        out
+    }
+
+    /// Reads broadcast events until `until` matches (or fails after a few seconds).
+    async fn wait_for(events: &mut broadcast::Receiver<Value>, collected: &mut Vec<Value>, until: impl Fn(&Value) -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let next = tokio::time::timeout(left, events.recv()).await.expect("timed out waiting for the controller");
+            let event = next.expect("channel open");
+            let done = until(&event);
+            collected.push(event);
+            if done {
+                return;
+            }
+        }
+    }
+
+    fn types(events: &[Value]) -> Vec<String> {
+        events.iter().map(|e| e["type"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    fn is_idle(e: &Value) -> bool {
+        e["type"] == "agent-status" && e["status"] == "idle"
+    }
+
+    #[tokio::test]
+    async fn a_page_that_opens_gets_the_whole_state() {
+        let r = rig("initial", "http://127.0.0.1:9/v1");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx).await;
+        let got = drain(&mut rx).await;
+        let kinds = types(&got);
+        for needed in ["ready", "host-info", "projects", "selected-mode", "settings", "conversation", "conversation-work", "agent-status", "draft", "context-info", "conversation-list"] {
+            assert!(kinds.contains(&needed.to_string()), "missing {needed}: {kinds:?}");
+        }
+        let info = got.iter().find(|m| m["type"] == "host-info").unwrap();
+        assert_eq!(info["kind"], "web");
+        let settings = got.iter().find(|m| m["type"] == "settings").unwrap();
+        assert_eq!(settings["settings"]["providers"][0]["baseUrl"], "http://127.0.0.1:9/v1");
+        assert_eq!(got.iter().find(|m| m["type"] == "projects").unwrap()["projects"][0]["active"], true);
+        let list = got.iter().find(|m| m["type"] == "conversation-list").unwrap();
+        assert_eq!(list["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(list["conversations"][0]["title"], "New conversation");
+    }
+
+    #[tokio::test]
+    async fn a_message_runs_the_agent_and_the_conversation_is_saved() {
+        let (base, _) = fake_server(vec![text_reply("Hi from the model")]).await;
+        let mut r = rig("chat", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "user-message", "content": "hello there", "mode": "agent", "attachments": [] }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        let kinds = types(&got);
+        assert!(kinds.contains(&"agent-status".to_string()) && kinds.contains(&"generation-metrics".to_string()), "{kinds:?}");
+        let reply = got.iter().find(|m| m["type"] == "agent-message" && m["streaming"] == false).unwrap();
+        assert_eq!((reply["role"].clone(), reply["content"].clone()), (json!("agent"), json!("Hi from the model")));
+        assert!(got.iter().any(|m| m["type"] == "conversation-work" && m["active"] == true), "the page is told work started");
+        // Saved in the TypeScript layout: title from the first message, messages and events.
+        let wid = workspace_id(&r.root);
+        let stored: Vec<Value> = r.ctx.state.get(&format!("arzeno.conversations.{wid}")).unwrap();
+        assert_eq!(stored[0]["title"], "hello there");
+        assert_eq!(stored[0]["messages"], json!([{ "role": "user", "content": "hello there" }, { "role": "agent", "content": "Hi from the model", "metrics": stored[0]["messages"][1]["metrics"] }]));
+        assert_eq!(stored[0]["events"][0]["role"], "user");
+        // A page that opens later sees the conversation.
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx2).await;
+        let again = drain(&mut rx2).await;
+        assert_eq!(again.iter().find(|m| m["type"] == "conversation").unwrap()["messages"].as_array().unwrap().len(), 2);
+        // And after a restart.
+        let reopened = Controller::new("demo".into(), r.root.clone(), r.ctx.clone());
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        reopened.handle(json!({ "type": "webview-ready" }), &tx3).await;
+        assert_eq!(drain(&mut rx3).await.iter().find(|m| m["type"] == "conversation").unwrap()["messages"][0]["content"], "hello there");
+    }
+
+    #[tokio::test]
+    async fn an_edit_waits_for_the_user_and_session_scope_stops_the_asking() {
+        let (base, _) = fake_server(vec![
+            tool_reply(vec![("c1", "write_file", json!({ "file_path": "a.txt", "content": "one" }))]),
+            tool_reply(vec![("c2", "write_file", json!({ "file_path": "b.txt", "content": "two" }))]),
+            text_reply("Both written."),
+        ])
+        .await;
+        let mut r = rig("approve", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "user-message", "content": "write files", "mode": "agent" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "approval-request").await;
+        let card = got.last().unwrap().clone();
+        assert_eq!((card["toolName"].clone(), card["fileName"].clone(), card["hasPreview"].clone(), card["created"].clone()), (json!("write_file"), json!("a.txt"), json!(true), json!(true)));
+        assert_eq!(card["newContent"], "one");
+        assert_eq!(card["scopeKey"], "edits");
+        assert!(!r.root.join("a.txt").exists(), "nothing is written before the user says yes");
+        // A page that opens now sees the same card again.
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx2).await;
+        assert!(drain(&mut rx2).await.iter().any(|m| m["type"] == "approval-request" && m["id"] == card["id"]));
+        r.controller.handle(json!({ "type": "approve", "id": card["id"], "scope": "session", "scopeKey": "edits" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert_eq!(std::fs::read_to_string(r.root.join("a.txt")).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(r.root.join("b.txt")).unwrap(), "two", "the second edit was covered by the session grant");
+        assert_eq!(got.iter().filter(|m| m["type"] == "approval-request").count(), 1);
+        assert_eq!(got.iter().filter(|m| m["type"] == "file-change").count(), 2);
+        assert!(got.iter().any(|m| m["type"] == "tool-log" && m["content"].as_str().unwrap_or("").starts_with("FILE_PATH: a.txt\n")));
+    }
+
+    #[tokio::test]
+    async fn rejecting_with_feedback_and_stopping_leave_the_files_alone() {
+        let (base, seen) = fake_server(vec![tool_reply(vec![("c1", "write_file", json!({ "file_path": "a.txt", "content": "x" }))]), text_reply("ok")]).await;
+        let mut r = rig("reject", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "user-message", "content": "go" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "approval-request").await;
+        r.controller.handle(json!({ "type": "reject", "id": got.last().unwrap()["id"], "feedback": "not like that" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert!(!r.root.join("a.txt").exists());
+        assert!(seen.lock().unwrap()[1]["messages"].to_string().contains("not like that"));
+
+        // Stop while a card is open: the agent is released and the card goes away.
+        let (base, _) = fake_server(vec![tool_reply(vec![("c1", "write_file", json!({ "file_path": "b.txt", "content": "x" }))]), text_reply("never reached")]).await;
+        let mut r2 = rig("stop", &base);
+        r2.controller.handle(json!({ "type": "user-message", "content": "go" }), &tx).await;
+        let mut got2 = Vec::new();
+        wait_for(&mut r2.events, &mut got2, |e| e["type"] == "approval-request").await;
+        r2.controller.handle(json!({ "type": "stop-agent" }), &tx).await;
+        wait_for(&mut r2.events, &mut got2, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert!(got2.iter().any(|m| m["type"] == "prompts-cancelled"));
+        assert!(!r2.root.join("b.txt").exists());
+        assert!(!r2.controller.is_working());
+    }
+
+    #[tokio::test]
+    async fn auto_approve_and_permission_rules() {
+        let (base, _) = fake_server(vec![
+            tool_reply(vec![("c1", "write_file", json!({ "file_path": "a.txt", "content": "1" })), ("c2", "write_file", json!({ "file_path": "secret.txt", "content": "2" }))]),
+            text_reply("done"),
+        ])
+        .await;
+        let mut r = rig("rules", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut settings = crate::settings::default_settings();
+        settings["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "m", "apiKey": "" }]);
+        settings["activeProviderId"] = json!("fake");
+        settings["permissionRules"] = json!([{ "tool": "write_file", "matcher": "secret", "decision": "deny" }]);
+        r.controller.handle(json!({ "type": "settings-change", "settings": settings }), &tx).await;
+        r.controller.handle(json!({ "type": "auto-approve-change", "enabled": true }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "go" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert_eq!(std::fs::read_to_string(r.root.join("a.txt")).unwrap(), "1");
+        assert!(!r.root.join("secret.txt").exists(), "a deny rule wins over auto-approve");
+        assert!(!got.iter().any(|m| m["type"] == "approval-request"), "nobody was asked");
+    }
+
+    #[tokio::test]
+    async fn conversations_can_be_created_switched_and_deleted() {
+        let (base, _) = fake_server(vec![text_reply("one"), text_reply("two")]).await;
+        let mut r = rig("convs", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut got = Vec::new();
+        r.controller.handle(json!({ "type": "user-message", "content": "first chat" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        r.controller.handle(json!({ "type": "new-conversation" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-list" && e["conversations"].as_array().unwrap().len() == 2).await;
+        let empty = got.iter().rev().find(|m| m["type"] == "conversation").unwrap();
+        assert_eq!(empty["messages"], json!([]));
+        // Asking for a new one while this one is empty reuses it.
+        r.controller.handle(json!({ "type": "new-conversation" }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "second chat" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false && e["conversationId"] != json!("")).await;
+        let list = r.controller.inner.list_message();
+        assert_eq!(list["conversations"].as_array().unwrap().len(), 2);
+        let first_id = list["conversations"][0]["id"].clone();
+        assert_eq!(list["conversations"][1]["title"], "second chat");
+        r.controller.handle(json!({ "type": "select-conversation", "id": first_id }), &tx).await;
+        let shown = r.controller.inner.conversation_message();
+        assert_eq!(shown["messages"][0]["content"], "first chat");
+        r.controller.handle(json!({ "type": "delete-conversation", "id": first_id }), &tx).await;
+        let list = r.controller.inner.list_message();
+        assert_eq!(list["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(list["activeId"], list["conversations"][0]["id"]);
+        // Deleting the last one leaves a fresh empty conversation, never none.
+        let last = list["activeId"].clone();
+        r.controller.handle(json!({ "type": "delete-conversation", "id": last }), &tx).await;
+        assert_eq!(r.controller.inner.list_message()["conversations"][0]["title"], "New conversation");
+    }
+
+    #[tokio::test]
+    async fn settings_are_saved_without_leaking_the_key_and_reach_the_page() {
+        let r = rig("settings", "http://127.0.0.1:9/v1");
+        let mut events = r.controller.subscribe();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut settings = r.controller.inner.st.lock().unwrap().settings.clone();
+        settings["providers"][0]["model"] = json!("bigger-model");
+        settings["providers"][0]["apiKey"] = json!("sk-new-secret");
+        settings["maxIterations"] = json!(99999);
+        r.controller.handle(json!({ "type": "settings-change", "settings": settings }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut events, &mut got, |e| e["type"] == "settings").await;
+        let sent = got.last().unwrap();
+        assert_eq!((sent["settings"]["providers"][0]["model"].clone(), sent["settings"]["maxIterations"].clone()), (json!("bigger-model"), json!(160)));
+        let on_disk = std::fs::read_to_string(r.ctx.config.data_dir.join("state.json")).unwrap();
+        assert!(!on_disk.contains("sk-new-secret") && on_disk.contains("bigger-model"));
+        assert_eq!(r.ctx.settings.read()["providers"][0]["apiKey"], "sk-new-secret");
+    }
+
+    #[tokio::test]
+    async fn providers_can_be_tested_and_their_models_listed() {
+        use axum::{routing::get, Json, Router};
+        let (base, _) = fake_server(vec![text_reply("ok")]).await;
+        let models = Router::new().route("/v1/models", get(|| async { Json(json!({ "data": [{ "id": "llama", "meta": { "n_ctx_train": 8192 } }, { "id": "other" }] })) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let models_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, models).await.unwrap() });
+        let mut r = rig("providers", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "test-provider", "provider": { "id": "p", "type": "OpenAICompatible", "baseUrl": base, "model": "m" } }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "provider-status" && e["state"] != "loading").await;
+        assert_eq!((got.last().unwrap()["state"].clone(), got.last().unwrap()["providerId"].clone()), (json!("ok"), json!("p")));
+        r.controller.handle(json!({ "type": "list-provider-models", "provider": { "id": "p", "baseUrl": models_base } }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "provider-models").await;
+        let listed = got.last().unwrap();
+        assert_eq!(listed["models"], json!([{ "id": "llama", "contextLength": 8192 }, { "id": "other", "contextLength": null }]));
+        r.controller.handle(json!({ "type": "test-provider", "provider": { "id": "bad", "type": "OpenAICompatible", "baseUrl": "http://127.0.0.1:9/v1", "model": "m" } }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "provider-status" && e["providerId"] == "bad" && e["state"] != "loading").await;
+        assert_eq!(got.last().unwrap()["state"], "error");
+    }
+
+    #[tokio::test]
+    async fn undoing_a_change_restores_the_file_and_stays_inside_the_project() {
+        let r = rig("undo", "http://127.0.0.1:9/v1");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        std::fs::write(r.root.join("a.txt"), "new").unwrap();
+        r.controller.handle(json!({ "type": "undo-file-change", "change": { "filePath": "a.txt", "oldContent": "old", "newContent": "new", "created": false } }), &tx).await;
+        assert_eq!(std::fs::read_to_string(r.root.join("a.txt")).unwrap(), "old");
+        std::fs::write(r.root.join("made.txt"), "x").unwrap();
+        r.controller.handle(json!({ "type": "undo-file-change", "change": { "filePath": "made.txt", "oldContent": "", "newContent": "x", "created": true } }), &tx).await;
+        assert!(!r.root.join("made.txt").exists());
+        let outside = r.root.parent().unwrap().join("escape.txt");
+        let mut events = r.controller.subscribe();
+        r.controller.handle(json!({ "type": "undo-file-change", "change": { "filePath": "../escape.txt", "oldContent": "pwned", "created": false } }), &tx).await;
+        assert!(!outside.exists(), "a change outside the project is never written");
+        let mut got = Vec::new();
+        wait_for(&mut events, &mut got, |e| e["type"] == "error").await;
+        assert!(got.last().unwrap()["message"].as_str().unwrap().contains("outside the project"));
+    }
+
+    #[tokio::test]
+    async fn search_finds_conversations_by_title_and_text_across_projects() {
+        let (base, _) = fake_server(vec![text_reply("The database is Postgres.")]).await;
+        let mut r = rig("search", &base);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "user-message", "content": "which database do we use" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        r.controller.handle(json!({ "type": "conversation-search", "query": "postgres" }), &tx).await;
+        let found = drain(&mut rx).await.into_iter().find(|m| m["type"] == "conversation-search-results").unwrap();
+        assert_eq!(found["results"].as_array().unwrap().len(), 1);
+        assert_eq!((found["results"][0]["matchIn"].clone(), found["results"][0]["projectName"].clone()), (json!("text"), json!("demo")));
+        assert!(found["results"][0]["snippet"].as_str().unwrap().contains("Postgres"));
+        r.controller.handle(json!({ "type": "conversation-search", "query": "nothing like this" }), &tx).await;
+        assert!(drain(&mut rx).await.into_iter().find(|m| m["type"] == "conversation-search-results").unwrap()["results"].as_array().unwrap().is_empty());
+        assert_eq!(found["projects"][0]["conversations"], 1);
+    }
+
+    #[tokio::test]
+    async fn guidance_given_during_a_run_reaches_the_model() {
+        let (base, seen) = fake_server(vec![tool_reply(vec![("c1", "run_terminal", json!({ "command": if cfg!(windows) { "Start-Sleep -Milliseconds 800" } else { "sleep 1" } }))]), text_reply("noted")]).await;
+        let mut r = rig("guidance", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "auto-approve-change", "enabled": true }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "run something slow" }), &tx).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        r.controller.handle(json!({ "type": "agent-guidance", "content": "use the fast path" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert!(seen.lock().unwrap()[1]["messages"].to_string().contains("use the fast path"));
+    }
+
+    #[test]
+    fn thinking_grows_then_closes_without_duplicates() {
+        let mut events = vec![json!({ "type": "tool", "tool": "x", "content": "y" })];
+        apply_thinking(&mut events, "hm", true);
+        apply_thinking(&mut events, "hmm, let me", true);
+        assert_eq!(events.len(), 2);
+        apply_thinking(&mut events, "hmm, let me see", false);
+        assert_eq!((events.len(), events[1]["streaming"].clone(), events[1]["content"].clone()), (2, Value::Null, json!("hmm, let me see")));
+        apply_thinking(&mut events, "another thought", false);
+        assert_eq!(events.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn claude_models_are_listed_with_the_anthropic_headers_and_sorted() {
+        use axum::{http::HeaderMap, routing::get, Json, Router};
+        let app = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                if headers.get("x-api-key").and_then(|v| v.to_str().ok()) != Some("k") || headers.get("anthropic-version").is_none() {
+                    return Json(json!({ "error": { "message": "invalid x-api-key" } }));
+                }
+                Json(json!({ "data": [{ "id": "claude-b" }, { "id": "claude-a", "max_input_tokens": 200000 }] }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut r = rig("claude-models", "http://127.0.0.1:9/v1");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "list-provider-models", "provider": { "id": "c", "type": "Anthropic", "baseUrl": base, "apiKey": "k" } }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "provider-models").await;
+        assert_eq!(got.last().unwrap()["models"], json!([{ "id": "claude-a", "contextLength": 200000 }, { "id": "claude-b", "contextLength": null }]));
+    }
+
+    // ===== Skills and MCP =====
+
+    #[tokio::test]
+    async fn the_skills_store_lists_installs_removes_and_searches() {
+        let d = crate::agent::mcp::tests::dir("ctl-store");
+        std::fs::create_dir_all(&d).unwrap();
+        let cli = crate::agent::skills::tests::fake_cli(&d);
+        let store = crate::agent::skills::StoreOptions { cli: cli.clone(), raw_base: crate::agent::skills::tests::raw_site().await };
+        let mut r = rig_with("store", "http://127.0.0.1:9/v1", store);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx).await;
+        let first = drain(&mut rx).await;
+        let items = first.iter().find(|m| m["type"] == "store-items").unwrap();
+        assert_eq!(items["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect::<Vec<_>>(), ["skill.frontend-design", "skill.code-review", "agent.implementer"]);
+        assert!(items["items"].as_array().unwrap().iter().all(|i| i["installed"] == false));
+        assert_eq!(first.iter().find(|m| m["type"] == "installed-items").unwrap()["items"], json!([]));
+        assert!(first.iter().any(|m| m["type"] == "store-status"));
+
+        let mut got = Vec::new();
+        r.controller.handle(json!({ "type": "install-store-item", "id": "skill.code-review" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "installed-items").await;
+        let statuses: Vec<&str> = got.iter().filter(|m| m["type"] == "store-status").map(|m| m["message"].as_str().unwrap()).collect();
+        assert_eq!(statuses, ["Installing store item...", "Code Review installed in ~/.arzeno/skills."]);
+        let installed = got.last().unwrap()["items"].clone();
+        assert_eq!((installed[0]["kind"].clone(), installed[0]["name"].clone(), installed[0]["scope"].clone()), (json!("skill"), json!("code-review"), json!("user")));
+        assert!(got.iter().find(|m| m["type"] == "store-items").unwrap()["items"][1]["installed"] == true);
+
+        // Removal works on what is installed, and on nothing else.
+        let path = installed[0]["path"].as_str().unwrap().to_string();
+        let precious = r.root.join("src");
+        std::fs::create_dir_all(&precious).unwrap();
+        r.controller.handle(json!({ "type": "remove-installed", "path": precious.to_string_lossy() }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "installed-items").await;
+        let refusal = got.iter().rev().find(|m| m["type"] == "store-status").unwrap();
+        assert!(refusal["error"] == true && refusal["message"].as_str().unwrap().contains("Not an installed skill or agent") && precious.exists());
+        r.controller.handle(json!({ "type": "remove-installed", "path": path }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "installed-items" && e["items"] == json!([])).await;
+        assert!(got.iter().any(|m| m["type"] == "store-status" && m["message"] == "Removed code-review."));
+        r.controller.handle(json!({ "type": "uninstall-store-item", "id": "skill.code-review" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "store-items").await;
+        assert!(got.iter().any(|m| m["message"] == "Store item was not installed."));
+
+        if cli.is_some() {
+            r.controller.handle(json!({ "type": "search-store", "query": "pdf" }), &tx).await;
+            wait_for(&mut r.events, &mut got, |e| e["type"] == "store-status" && e["message"].as_str().unwrap_or("").contains("online skill(s) found")).await;
+            let found = got.iter().rev().find(|m| m["type"] == "store-items").unwrap();
+            assert_eq!((found["items"][0]["id"].clone(), found["items"][0]["source"].clone()), (json!("skills.sh:owner/repo/pdf-tools"), json!("skills.sh")));
+            r.controller.handle(json!({ "type": "install-store-item", "id": "skills.sh:owner/repo/pdf-tools" }), &tx).await;
+            wait_for(&mut r.events, &mut got, |e| e["type"] == "installed-items" && e["items"].as_array().map(|i| !i.is_empty()).unwrap_or(false)).await;
+            r.controller.handle(json!({ "type": "check-store-update", "id": "skills.sh:owner/repo/pdf-tools" }), &tx).await;
+            wait_for(&mut r.events, &mut got, |e| e["type"] == "store-update-status").await;
+            assert_eq!((got.last().unwrap()["installed"].clone(), got.last().unwrap()["updateAvailable"].clone()), (json!(true), json!(true)));
+            r.controller.handle(json!({ "type": "search-store", "query": "x" }), &tx).await;
+            wait_for(&mut r.events, &mut got, |e| e["type"] == "store-status" && e["error"] == true).await;
+            assert!(got.last().unwrap()["message"].as_str().unwrap().contains("at least 2 characters"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_servers_from_the_settings_are_started_for_a_run_and_restarted_when_they_change() {
+        let d = crate::agent::mcp::tests::dir("ctl-mcp");
+        let Some(server) = crate::agent::mcp::tests::fake_server(&d, "ctlserver", 3) else { return };
+        let (base, seen) = crate::agent::run::tests::smart_server(|body| {
+            let results = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+            let asked_to_echo = body["messages"].to_string().contains("use echo");
+            let reply = if asked_to_echo && results == 0 { tool_reply(vec![("m1", "echo", json!({ "text": "hi" }))]) } else { text_reply("ok") };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let mut r = rig("mcp", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut settings = r.controller.inner.st.lock().unwrap().settings.clone();
+        settings["mcpServers"] = json!([server]);
+        r.controller.handle(json!({ "type": "settings-change", "settings": settings.clone() }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "use echo" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "approval-request").await;
+        let card = got.last().unwrap().clone();
+        assert_eq!((card["toolName"].clone(), card["scopeKey"].clone(), card["description"].clone()), (json!("echo"), json!("tool:echo"), json!("text: hi")));
+        r.controller.handle(json!({ "type": "approve", "id": card["id"] }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert!(got.iter().any(|m| m["type"] == "tool-log" && m["content"] == "echo: hi\nfrom-settings"), "the server's answer reaches the page");
+        let first = seen.lock().unwrap()[0].clone();
+        assert!(first["tools"].to_string().contains("\"echo\""), "the model was offered the server's tools");
+
+        // The same settings keep the same server; turning it off removes its tools.
+        let before = r.controller.inner.mcp.lock().await.1.clone().unwrap();
+        r.controller.handle(json!({ "type": "user-message", "content": "plain question" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert!(Arc::ptr_eq(&before, r.controller.inner.mcp.lock().await.1.as_ref().unwrap()), "an unchanged server is not restarted");
+        settings["mcpServers"][0]["enabled"] = json!(false);
+        r.controller.handle(json!({ "type": "settings-change", "settings": settings }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "another question" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        assert!(!last["tools"].to_string().contains("\"echo\""), "a disabled server offers nothing");
+        assert!(r.controller.inner.mcp.lock().await.1.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_start_is_reported_in_the_chat_and_the_run_goes_on() {
+        let (base, _) = fake_server(vec![text_reply("still working")]).await;
+        let mut r = rig("mcp-broken", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut settings = r.controller.inner.st.lock().unwrap().settings.clone();
+        settings["mcpServers"] = json!([{ "id": "x", "name": "Broken", "command": "definitely-not-a-program-xyz", "enabled": true }]);
+        r.controller.handle(json!({ "type": "settings-change", "settings": settings }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "hello" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert!(got.iter().any(|m| m["type"] == "tool-log" && m["tool"] == "mcp" && m["content"].as_str().unwrap().contains("MCP server not available: Broken: ")), "{got:?}");
+        assert!(got.iter().any(|m| m["type"] == "agent-message" && m["content"] == "still working"));
+    }
+
+    #[tokio::test]
+    async fn installing_a_skill_asks_even_when_everything_else_is_allowed() {
+        let d = crate::agent::mcp::tests::dir("ctl-install");
+        std::fs::create_dir_all(&d).unwrap();
+        let Some(cli) = crate::agent::skills::tests::fake_cli(&d) else { return };
+        let store = crate::agent::skills::StoreOptions { cli: Some(cli), raw_base: crate::agent::skills::tests::raw_site().await };
+        let (base, _) = fake_server(vec![tool_reply(vec![("i1", "install_skill", json!({ "skill_id": "skills.sh:owner/repo/pdf-tools" }))]), text_reply("done")]).await;
+        let mut r = rig_with("install", &base, store);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut settings = r.controller.inner.st.lock().unwrap().settings.clone();
+        settings["deferRareTools"] = json!(false);
+        settings["autoApproveTools"] = json!(true);
+        r.controller.handle(json!({ "type": "settings-change", "settings": settings }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "install it" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "approval-request").await;
+        let card = got.last().unwrap().clone();
+        assert_eq!(card["toolName"], "install_skill");
+        assert_eq!(card["description"], "Skill: pdf-tools\nDescription: Works with PDFs (online copy)\nID: skills.sh:owner/repo/pdf-tools");
+        assert!(card["scopeKey"].is_null(), "no \"don't ask again\" for this");
+        assert!(!r.ctx.config.agent_home.join(".arzeno/skills/pdf-tools").exists(), "nothing is installed before the answer");
+        r.controller.handle(json!({ "type": "reject", "id": card["id"] }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        assert!(!r.ctx.config.agent_home.join(".arzeno/skills/pdf-tools").exists());
+    }
+
+    // ===== Actions on one message =====
+
+    /// Two finished turns: the first writes a.txt, the second a command creates shell.txt and a.txt is rewritten.
+    async fn two_turns(name: &str) -> (Rig, mpsc::UnboundedSender<Value>) {
+        let (base, _) = fake_server(vec![
+            tool_reply(vec![("w1", "write_file", json!({ "file_path": "a.txt", "content": "v1" }))]),
+            text_reply("wrote v1"),
+            tool_reply(vec![("t1", "run_terminal", json!({ "command": "echo hi > shell.txt" })), ("w2", "write_file", json!({ "file_path": "a.txt", "content": "v2" }))]),
+            text_reply("wrote v2"),
+        ])
+        .await;
+        let mut r = rig(name, &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "auto-approve-change", "enabled": true }), &tx).await;
+        let mut got = Vec::new();
+        for prompt in ["first", "second"] {
+            r.controller.handle(json!({ "type": "user-message", "content": prompt }), &tx).await;
+            wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        }
+        (r, tx)
+    }
+
+    fn roles(r: &Rig) -> Vec<String> {
+        r.controller.inner.conversation_message()["messages"].as_array().unwrap().iter().map(|m| format!("{}:{}", m["role"].as_str().unwrap(), m["content"].as_str().unwrap())).collect()
+    }
+
+    #[tokio::test]
+    async fn a_message_can_be_deleted_from_the_conversation() {
+        let (mut r, tx) = two_turns("delete").await;
+        assert_eq!(roles(&r), ["user:first", "agent:wrote v1", "user:second", "agent:wrote v2"]);
+        r.controller.handle(json!({ "type": "message-action", "action": "delete", "role": "agent", "content": "wrote v1" }), &tx).await;
+        assert_eq!(roles(&r), ["user:first", "user:second", "agent:wrote v2"]);
+        let events = r.controller.inner.conversation_message()["events"].clone();
+        assert!(!events.to_string().contains("wrote v1") && events.to_string().contains("wrote v2"), "it leaves the timeline too");
+        // A message that is not there changes nothing, and a new agent no longer remembers the deleted reply.
+        r.controller.handle(json!({ "type": "message-action", "action": "delete", "role": "agent", "content": "never said" }), &tx).await;
+        assert_eq!(roles(&r).len(), 3);
+        let stored: Vec<Value> = r.ctx.state.get(&format!("arzeno.conversations.{}", workspace_id(&r.root))).unwrap();
+        assert_eq!(stored[0]["messages"].as_array().unwrap().len(), 3, "saved");
+        assert!(r.controller.inner.agents.lock().unwrap().is_empty());
+        // The page sends the text without the whitespace a model left at its end.
+        r.controller.handle(json!({ "type": "message-action", "action": "delete", "role": "agent", "content": "  wrote v2\n" }), &tx).await;
+        assert_eq!(roles(&r), ["user:first", "user:second"]);
+        let _ = &mut r.events;
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_forked_at_a_message() {
+        let (r, tx) = two_turns("fork").await;
+        let original = r.controller.inner.active_id();
+        r.controller.handle(json!({ "type": "message-action", "action": "fork", "role": "agent", "content": "wrote v1" }), &tx).await;
+        let list = r.controller.inner.list_message();
+        assert_eq!(list["conversations"].as_array().unwrap().len(), 2);
+        assert_ne!(list["activeId"], json!(original), "the fork is open");
+        assert_eq!(list["conversations"][1]["title"], "Fork of first");
+        assert_eq!(roles(&r), ["user:first", "agent:wrote v1"]);
+        let events = r.controller.inner.conversation_message()["events"].clone();
+        assert!(events.to_string().contains("a.txt") && !events.to_string().contains("wrote v2"), "its timeline stops at the message too: {events}");
+        // The original is untouched and can be opened again.
+        r.controller.handle(json!({ "type": "select-conversation", "id": original }), &tx).await;
+        assert_eq!(roles(&r).len(), 4);
+        // Writing in the fork continues from the forked point.
+        r.controller.handle(json!({ "type": "select-conversation", "id": list["activeId"] }), &tx).await;
+        assert_eq!(roles(&r).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rewinding_removes_the_messages_and_puts_back_what_the_agent_and_its_commands_changed() {
+        let (mut r, tx) = two_turns("rewind").await;
+        let project = r.root.clone();
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "v2");
+        assert!(project.join("shell.txt").exists());
+        let mut got = Vec::new();
+
+        // Say no: nothing changes.
+        r.controller.handle(json!({ "type": "message-action", "action": "rewind", "role": "user", "content": "second" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["__srv"]["type"] == "host-dialog").await;
+        let dialog = got.last().unwrap()["__srv"].clone();
+        assert_eq!((dialog["dialog"]["kind"].clone(), dialog["dialog"]["message"].clone(), dialog["dialog"]["action"].clone(), dialog["project"].clone()), (json!("confirm"), json!("Rewind the conversation to before this message?"), json!("Rewind"), json!("demo")));
+        assert_eq!(dialog["dialog"]["detail"], "2 messages will be removed and 1 file changed since then will be restored: a.txt. In total 2 files in the project differ from before this message (including changes made by commands) and will be put back.");
+        // A page that opens now sees the open question.
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx2).await;
+        assert!(drain(&mut rx2).await.iter().any(|m| m["__srv"]["id"] == dialog["id"]));
+        r.controller.dialog_answer(dialog["id"].as_str().unwrap(), json!(false));
+        wait_for(&mut r.events, &mut got, |e| e["__srv"]["type"] == "host-dialog-closed").await;
+        assert_eq!(roles(&r).len(), 4);
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "v2");
+
+        // Say yes: the second turn is undone, the first stays.
+        r.controller.handle(json!({ "type": "message-action", "action": "rewind", "role": "user", "content": "second" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["__srv"]["type"] == "host-dialog").await;
+        r.controller.dialog_answer(got.last().unwrap()["__srv"]["id"].as_str().unwrap(), json!(true));
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation").await;
+        assert_eq!(roles(&r), ["user:first", "agent:wrote v1"]);
+        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "v1", "the edit is undone");
+        assert!(!project.join("shell.txt").exists(), "and so is the file a command made");
+        let events = r.controller.inner.conversation_message()["events"].to_string();
+        assert!(!events.contains("wrote v2") && events.contains("wrote v1"));
+        // Rewinding to the very first message empties the conversation and removes the file the agent made.
+        r.controller.handle(json!({ "type": "message-action", "action": "rewind", "role": "user", "content": "first" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["__srv"]["type"] == "host-dialog").await;
+        r.controller.dialog_answer(got.last().unwrap()["__srv"]["id"].as_str().unwrap(), json!(true));
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation" && e["messages"] == json!([])).await;
+        assert!(!project.join("a.txt").exists());
+        assert!(r.controller.inner.checkpoints.lock().unwrap().values().all(|m| m.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_rewound_while_the_agent_works() {
+        let (base, _) = fake_server(vec![tool_reply(vec![("t1", "run_terminal", json!({ "command": if cfg!(windows) { "Start-Sleep -Seconds 5" } else { "sleep 5" } }))]), text_reply("late")]).await;
+        let mut r = rig("rewind-busy", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "auto-approve-change", "enabled": true }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "slow" }), &tx).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        r.controller.handle(json!({ "type": "message-action", "action": "rewind", "role": "user", "content": "slow" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "agent-message" && e["content"] == "Stop the agent before rewinding the conversation.").await;
+        assert!(!got.iter().any(|m| m["__srv"]["type"] == "host-dialog"));
+        r.controller.handle(json!({ "type": "stop-agent" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+    }
+
+    // ===== Specialists =====
+
+    #[tokio::test]
+    async fn custom_agents_are_offered_and_their_instructions_steer_the_run() {
+        let (base, seen) = fake_server(vec![text_reply("done"), text_reply("done again"), text_reply("lite done")]).await;
+        let mut r = rig("specialists", &base);
+        let agents_dir = r.ctx.config.agent_home.join(".arzeno").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(agents_dir.join("docs.agent.md"), "---\nname: Docs writer\ndescription: Writes docs\n---\n\nAlways write in haiku.").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx).await;
+        let list = drain(&mut rx).await.into_iter().find(|m| m["type"] == "custom-agents").unwrap();
+        let ids: Vec<&str> = list["agents"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["builtin:lite", "builtin:explore", "builtin:review", "builtin:implement", "builtin:test", "builtin:webtest", "custom:arzeno:docs.agent.md"]);
+        assert_eq!(list["agents"][6]["name"], "Docs writer");
+
+        let mut got = Vec::new();
+        r.controller.handle(json!({ "type": "user-message", "content": "write", "mode": "custom:arzeno:docs.agent.md" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        let first = seen.lock().unwrap()[0].clone();
+        let system = first["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("# Active specialist instructions\nSelected specialist file: ") && system.contains("\nAlways write in haiku."), "the file's text is in the prompt");
+        assert!(first["tools"].as_array().unwrap().len() > 10, "a custom agent has the full tool set");
+
+        // A built-in specialist.
+        r.controller.handle(json!({ "type": "user-message", "content": "review", "mode": "builtin:review" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        let second = seen.lock().unwrap()[1].clone();
+        assert!(second["messages"][0]["content"].as_str().unwrap().contains("You are the Code Review specialist."));
+        assert!(!second["tools"].to_string().contains("write_file"), "a reviewer cannot edit");
+
+        // Lite: a short prompt and a handful of tools.
+        r.controller.handle(json!({ "type": "user-message", "content": "lite", "mode": "builtin:lite" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        let lite = seen.lock().unwrap()[2].clone();
+        let names: Vec<&str> = lite["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["run_terminal", "shell_output", "kill_shell", "web_fetch", "browser"]);
+        let prompt = lite["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.starts_with("You are a coding agent working in ") && !prompt.contains("# Tone and style") && prompt.len() < 1500, "{prompt}");
+    }
+}

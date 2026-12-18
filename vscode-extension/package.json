@@ -1,0 +1,55 @@
+{
+  "name": "arzeno-r",
+  "displayName": "Arzeno-R (Rust)",
+  "description": "Arzeno, the autonomous coding agent, powered by the Rust server. The chat opens in the sidebar and works on the folder you have open.",
+  "version": "0.1.0",
+  "publisher": "arzeno",
+  "license": "SEE LICENSE IN LICENSE",
+  "icon": "media/icon.png",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["AI", "Chat", "Programming Languages"],
+  "main": "./out/extension.js",
+  "activationEvents": ["onView:arzenoR.chat", "onCommand:arzenoR.openChat", "onStartupFinished"],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "arzeno-r", "title": "Arzeno-R", "icon": "media/logo-mono.svg" }]
+    },
+    "views": {
+      "arzeno-r": [{ "id": "arzenoR.chat", "name": "Arzeno-R", "type": "webview", "icon": "media/logo-mono.svg" }]
+    },
+    "commands": [
+      { "command": "arzenoR.openChat", "title": "Arzeno-R: Open Chat" },
+      { "command": "arzenoR.openInBrowser", "title": "Arzeno-R: Open in the Browser" },
+      { "command": "arzenoR.restartServer", "title": "Arzeno-R: Restart the Server" },
+      { "command": "arzenoR.showLog", "title": "Arzeno-R: Show the Server Log" }
+    ],
+    "configuration": {
+      "title": "Arzeno-R",
+      "properties": {
+        "arzenoR.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path of the Arzeno server executable. Empty uses the one that ships with this extension."
+        },
+        "arzenoR.serverPort": {
+          "type": "number",
+          "default": 0,
+          "description": "Port the server listens on (on this machine only). 0 picks a free one."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "build:server": "node scripts/package.js --server-only",
+    "prepackage": "npm run compile",
+    "package": "node scripts/package.js",
+    "package:fast": "node scripts/package.js --no-cargo"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.9.3"
+  }
+}

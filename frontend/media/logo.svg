@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
+  <!-- Arzeno: an open peak (a stylised A without its bar) circled by a rising orbit, and a spark beside the summit. -->
+  <defs>
+    <linearGradient id="arzeno-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f97316"/>
+      <stop offset="0.55" stop-color="#d9531e"/>
+      <stop offset="1" stop-color="#9a3412"/>
+    </linearGradient>
+    <radialGradient id="arzeno-glow" cx="44" cy="14" r="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arzeno-orbit" x1="9" y1="46" x2="55" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.95"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#arzeno-bg)"/>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#arzeno-glow)"/>
+  <path d="M16 50 L29.6 20.2 Q32 15.4 34.4 20.2 L48 50" fill="none" stroke="#ffffff" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M9.5 44.5 C 21 33.5, 40 31.5, 54.5 36.5" fill="none" stroke="url(#arzeno-orbit)" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M47 9 L48.7 13.3 L53 15 L48.7 16.7 L47 21 L45.3 16.7 L41 15 L45.3 13.3 Z" fill="#ffffff"/>
+</svg>

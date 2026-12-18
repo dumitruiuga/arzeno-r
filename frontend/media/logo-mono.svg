@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- Single-colour Arzeno mark for the VS Code activity bar and the chat participant. -->
+  <path d="M5.5 20 L10.9 8 Q12 5.9 13.1 8 L18.5 20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M3 17.4 C 7.6 13.2, 14.6 12.6, 21 14.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M18 2.2 L18.8 4.2 L20.8 5 L18.8 5.8 L18 7.8 L17.2 5.8 L15.2 5 L17.2 4.2 Z" fill="currentColor"/>
+</svg>

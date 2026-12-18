@@ -1,0 +1,8 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# Shell scripts run inside Linux containers: never CRLF, even in a Windows checkout.
+*.sh text eol=lf
+docker/* text eol=lf
+Dockerfile text eol=lf
+packaging/linux/*.sh text eol=lf

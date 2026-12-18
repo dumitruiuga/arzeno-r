@@ -1,0 +1,2094 @@
+//! Port of `agent/arzeno/ArzenoAgent.ts`: one conversation's agent. It keeps the whole transcript (tool calls included)
+//! between requests and runs the model → tools → model loop until the model answers without a tool.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::exec::{format_todos, Executor, ToolResult};
+use super::prompt::{build_system_prompt, PromptContext};
+use super::shell::{assess_command, cap_output, describe_shell, Decision};
+use super::{approval_scope, describe_call, is_read_only_mode, is_read_only_tool, resolve_subagent_type, subagent_label, subagent_tools, tools_for_mode, validate_tool_call, SubagentType};
+use crate::provider::{complete, estimate_tokens, ChatRequest, Completion, Delta, ProviderError, ToolCall};
+use crate::settings::{active_provider, context_window, file_part_lines, output_token_budget};
+
+pub const MAX_IDENTICAL_CALLS: u32 = 10;
+pub const MAX_IDENTICAL_SHELL_CALLS: u32 = 4;
+pub const MAX_CONSECUTIVE_FAILURES: u32 = 10;
+pub const MAX_TOOL_CALLS_PER_RESPONSE: usize = 16;
+pub const MAX_PROVIDER_RETRIES: u32 = 4;
+pub const MAX_LENGTH_RECOVERIES: u32 = 3;
+pub const MAX_EMPTY_NUDGES: u32 = 2;
+/// Sub-agents report back sooner than the parent: on a local model every step can take minutes.
+/// A fetched page longer than this is condensed when the model asked a question about it.
+pub const WEB_SUMMARY_THRESHOLD: usize = 12_000;
+pub const EXPLORE_MAX_STEPS: usize = 30;
+pub const SUBAGENT_MAX_STEPS: usize = 60;
+const MAX_REPEATED_RESULT_CHARS: usize = 6000;
+const TOOL_RESULT_CHAR_LIMIT: usize = 100_000;
+pub const CLEARED_MARKER: &str = "[Cleared to save context]";
+const KEEP_RECENT_MESSAGES: usize = 8;
+const CLEARED_GIST_CHARS: usize = 120;
+
+/// What the approval card shows and what "allow for this session" covers.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalMeta {
+    pub read_only: bool,
+    pub description: String,
+    pub preview: Option<Value>,
+    pub scope: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Approval {
+    pub approved: bool,
+    /// Instructions the user gave when refusing.
+    pub feedback: Option<String>,
+}
+
+/// How the agent talks to whoever runs it (the chat controller) while it works.
+#[async_trait]
+pub trait Host: Send + Sync {
+    fn agent_message(&self, content: &str, streaming: bool, metrics: Option<&Value>);
+    fn thinking(&self, content: &str, streaming: bool);
+    fn tool_progress(&self, progress: Option<Value>);
+    fn tool_log(&self, tool: &str, content: &str, file_path: Option<&str>);
+    fn file_change(&self, change: &Value);
+    fn status(&self, status: &str);
+    fn error(&self, message: &str);
+    fn metrics(&self, metrics: &Value);
+    fn mode_changed(&self, mode: &str);
+    async fn approve(&self, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval;
+    async fn ask_user(&self, question: &str, options: &[Value], multi_select: bool) -> Option<String>;
+    async fn plan_approval(&self, plan: &str) -> (bool, Option<String>);
+}
+
+#[derive(Clone)]
+pub struct AgentOptions {
+    pub env: Vec<(String, String)>,
+    pub shell_owner: String,
+    pub host_name: String,
+    pub reserved_ports: Vec<u16>,
+    pub trusted: bool,
+    pub home: Option<PathBuf>,
+    pub retry_base: Duration,
+    /// Set for a sub-agent launched by the task tool.
+    pub subagent: Option<SubagentType>,
+    pub web: super::web::WebOptions,
+    pub store: super::skills::StoreOptions,
+    /// Ports of this server on the machine: the browser must not open them.
+    pub browser_reserved: Vec<u16>,
+}
+
+pub struct Agent {
+    settings: Value,
+    options: AgentOptions,
+    shells: super::shell::BackgroundShells,
+    pub executor: Arc<Executor>,
+    client: reqwest::Client,
+    history: Vec<Value>,
+    call_counts: HashMap<String, (u32, String)>,
+    /// What the user typed while a run was going: added to the conversation before the next model request.
+    pub guidance: Arc<std::sync::Mutex<Vec<String>>>,
+    /// MCP tools (with a "deferred" flag) and the bridge that runs them.
+    additional: Vec<Value>,
+    mcp: Option<Arc<super::mcp::McpBridge>>,
+    /// Hidden tools the model found with tool_search.
+    found_deferred: Mutex<HashSet<String>>,
+}
+
+fn message_tokens(message: &Value) -> u64 {
+    estimate_tokens(&message.to_string())
+}
+
+/// The text the user typed with what they attached: pasted text and picked page elements travel as content, files and
+/// folders as paths the agent reads itself.
+pub fn build_user_content(prompt: &str, attachments: &[Value]) -> String {
+    let mut out = prompt.to_string();
+    for attachment in attachments {
+        let path = attachment["path"].as_str().unwrap_or("");
+        match (attachment["kind"].as_str().unwrap_or("file"), attachment["content"].as_str().filter(|c| !c.is_empty())) {
+            ("pasted-text" | "element", Some(content)) => out.push_str(&format!("\n\n<attachment kind=\"{}\" name=\"{path}\">\n{content}\n</attachment>", attachment["kind"].as_str().unwrap_or("text"))),
+            ("folder", _) => out.push_str(&format!("\n\nAttached folder: {path} (list it with list_directory)")),
+            (_, Some(content)) => out.push_str(&format!("\n\n<attachment kind=\"file\" name=\"{path}\">\n{content}\n</attachment>")),
+            (_, None) if !path.is_empty() => out.push_str(&format!("\n\nAttached file: {path} (read it with read_file)")),
+            _ => {}
+        }
+    }
+    out
+}
+
+impl Agent {
+    pub fn new(root: PathBuf, settings: Value, options: AgentOptions, shells: super::shell::BackgroundShells) -> Self {
+        let exec_options = super::exec::ExecOptions { env: options.env.clone(), shell_owner: options.shell_owner.clone(), shells: shells.clone(), web: options.web.clone(), skills: super::exec::SkillsConfig { trusted: options.trusted, home: options.home.clone(), store: options.store.clone() } };
+        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()) };
+        agent.executor.set_settings(agent.settings.clone());
+        agent
+    }
+
+    /// The MCP servers of the project: their tools are offered to the model, directly or after tool_search finds them.
+    pub fn set_mcp(&mut self, bridge: Option<Arc<super::mcp::McpBridge>>) {
+        self.additional = bridge.as_ref().map(|b| b.tools()).unwrap_or_default();
+        self.mcp = bridge;
+    }
+
+    fn is_found(&self, name: &str) -> bool {
+        self.found_deferred.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+    }
+
+    /// A rarely needed built-in tool stays out of the list until tool_search finds it (it saves prompt tokens).
+    fn is_hidden_builtin(&self, name: &str) -> bool {
+        self.settings["deferRareTools"] != json!(false) && super::rare_builtin_tools().iter().any(|n| n == name) && !self.is_found(name)
+    }
+
+    /// The tools the model is offered now: the mode's built-in ones, the MCP tools shown directly or already found, and
+    /// tool_search while some are still hidden.
+    fn tools_now(&self, mode: &str) -> Vec<Value> {
+        let sub = self.options.subagent;
+        let mut tools = match sub {
+            Some(kind) => subagent_tools(kind),
+            None => tools_for_mode(mode, true),
+        };
+        let default_mode = sub.is_none() && !matches!(mode, "ask" | "plan" | "builtin:explore" | "builtin:review" | "builtin:test" | "builtin:webtest" | "builtin:lite");
+        if !default_mode && sub != Some(SubagentType::GeneralPurpose) {
+            return tools;
+        }
+        tools.retain(|t| !self.is_hidden_builtin(t["name"].as_str().unwrap_or("")));
+        let hidden_builtins: Vec<String> = super::rare_builtin_tools().iter().filter(|n| self.is_hidden_builtin(n) && (sub.is_none() || !["install_skill", "search_skills"].contains(&n.as_str()))).cloned().collect();
+        let (hidden, shown): (Vec<&Value>, Vec<&Value>) = self.additional.iter().partition(|t| t["deferred"] == json!(true) && !self.is_found(t["name"].as_str().unwrap_or("")));
+        tools.extend(shown.into_iter().cloned());
+        if !hidden.is_empty() || !hidden_builtins.is_empty() {
+            let mut search = super::tool_search_schema();
+            let hint = if hidden_builtins.is_empty() { String::new() } else { format!(" Not listed yet: {}{}.", hidden_builtins.join(", "), if hidden.is_empty() { "" } else { " and MCP tools" }) };
+            search["description"] = json!(format!("{}{hint}", search["description"].as_str().unwrap_or("")));
+            tools.push(search);
+        }
+        tools
+    }
+
+    /// tool_search: finds hidden tools by keyword and makes them callable from the next request on.
+    fn search_deferred(&self, query: &str) -> ToolResult {
+        let words: Vec<String> = query.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() > 1).map(str::to_string).collect();
+        let mut hidden: Vec<Value> = super::rare_builtin_tools().iter().filter(|n| self.is_hidden_builtin(n)).filter_map(|n| super::builtin_schema(n)).collect();
+        hidden.extend(self.additional.iter().filter(|t| t["deferred"] == json!(true) && !self.is_found(t["name"].as_str().unwrap_or(""))).cloned());
+        let mut scored: Vec<(usize, &Value)> = hidden
+            .iter()
+            .map(|tool| {
+                let name = tool["name"].as_str().unwrap_or("").to_lowercase();
+                let text = format!("{name} {}", tool["description"].as_str().unwrap_or("").to_lowercase());
+                (words.iter().map(|w| if text.contains(w.as_str()) { if name.contains(w.as_str()) { 2 } else { 1 } } else { 0 }).sum(), tool)
+            })
+            .filter(|(score, _)| *score > 0)
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.truncate(8);
+        if scored.is_empty() {
+            return ToolResult { success: true, output: format!("No hidden tool matches \"{query}\". {} hidden tools remain; try other keywords.", hidden.len()), ..Default::default() };
+        }
+        let mut found = self.found_deferred.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lines = Vec::new();
+        for (_, tool) in scored {
+            let name = tool["name"].as_str().unwrap_or("").to_string();
+            let first_line: String = tool["description"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(200).collect();
+            lines.push(format!("- {name}: {first_line}"));
+            found.insert(name);
+        }
+        ToolResult { success: true, output: format!("Now available to call:\n{}", lines.join("\n")), ..Default::default() }
+    }
+
+    fn agent_store(&self) -> Option<super::skills::AgentStore> {
+        self.options.home.clone().map(|home| super::skills::AgentStore::new(home, self.options.store.clone()))
+    }
+
+    /// What the approval card says about installing a skill: its own name and description, looked up first.
+    async fn skill_summary(&self, id: &str) -> String {
+        let full = if id.starts_with("skills.sh:") { id.to_string() } else { format!("skills.sh:{id}") };
+        match self.agent_store() {
+            Some(store) => match store.preview(&full).await {
+                Ok((name, description)) => format!("Skill: {name}\nDescription: {description}\nID: {id}"),
+                Err(error) => format!("Skill ID: {id}\nPreview unavailable: {error}"),
+            },
+            None => format!("Skill ID: {id}\nPreview unavailable: no home folder for installed skills."),
+        }
+    }
+
+    pub fn update_settings(&mut self, settings: Value) {
+        self.executor.set_settings(settings.clone());
+        self.settings = settings;
+    }
+
+    pub fn history(&self) -> &[Value] {
+        &self.history
+    }
+
+    /// Restores the visible conversation as the model's history (tool calls of earlier sessions are not kept).
+    pub fn restore(&mut self, messages: &[Value]) {
+        self.history = messages
+            .iter()
+            .filter_map(|m| {
+                let content = m["content"].as_str()?.to_string();
+                match m["role"].as_str()? {
+                    "user" => Some(json!({ "role": "user", "content": build_user_content(&content, m["references"].as_array().map(Vec::as_slice).unwrap_or(&[])) })),
+                    "agent" => Some(json!({ "role": "assistant", "content": content })),
+                    _ => None,
+                }
+            })
+            .collect();
+    }
+
+    /// Clears the tool results older than the last few messages, then drops the oldest steps while over budget.
+    /// Returns what was done, for the thinking note.
+    pub fn compact(&mut self, budget_tokens: u64) -> Option<String> {
+        let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
+        if total(&self.history) <= budget_tokens {
+            return None;
+        }
+        let mut cleared = 0;
+        let keep_from = self.history.len().saturating_sub(KEEP_RECENT_MESSAGES);
+        for message in self.history[..keep_from].iter_mut() {
+            if message["role"] == "tool" && !message["content"].as_str().unwrap_or("").starts_with(CLEARED_MARKER) {
+                let gist: String = message["content"].as_str().unwrap_or("").chars().take(CLEARED_GIST_CHARS).collect();
+                message["content"] = json!(format!("{CLEARED_MARKER} This older tool result is no longer needed. It began: {gist}"));
+                cleared += 1;
+            }
+        }
+        let mut dropped = 0;
+        while total(&self.history) > budget_tokens && self.history.len() > KEEP_RECENT_MESSAGES + 1 {
+            let removed = self.history.remove(1);
+            dropped += 1;
+            if removed["tool_calls"].is_array() {
+                while self.history.get(1).map(|m| m["role"] == "tool").unwrap_or(false) {
+                    self.history.remove(1);
+                    dropped += 1;
+                }
+            }
+        }
+        // A history never starts with a tool result whose call was dropped.
+        while self.history.get(1).map(|m| m["role"] == "tool").unwrap_or(false) {
+            self.history.remove(1);
+            dropped += 1;
+        }
+        if dropped > 0 {
+            self.history.insert(1, json!({ "role": "user", "content": "<system-reminder>Earlier steps of this conversation were removed to save context. Continue from the messages below.</system-reminder>" }));
+        }
+        Some(format!("Context compacted: {cleared} old tool results cleared{}.", if dropped > 0 { format!(", {dropped} older messages dropped") } else { String::new() }))
+    }
+
+    pub async fn run(&mut self, prompt: &str, mode: &str, attachments: &[Value], specialist: &str, host: &dyn Host, cancel: &CancellationToken) {
+        self.call_counts.clear();
+        self.history.push(json!({ "role": "user", "content": build_user_content(prompt, attachments) }));
+        if self.options.subagent.is_none() && !super::hooks::hooks_for(&self.settings["hooks"], "UserPromptSubmit", None).is_empty() {
+            let hook = self.run_hooks("UserPromptSubmit", json!({ "prompt": prompt }), None).await;
+            hook.warnings.iter().for_each(|w| host.thinking(w, false));
+            if let Some(reason) = hook.blocked {
+                host.agent_message(&format!("A UserPromptSubmit hook stopped this request: {reason}"), false, None);
+                self.history.push(json!({ "role": "assistant", "content": format!("(The request was stopped by a hook: {reason})") }));
+                host.status("idle");
+                return;
+            }
+            if !hook.output.is_empty() {
+                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>Output of a UserPromptSubmit hook:\n{}</system-reminder>", hook.output) }));
+            }
+        }
+        let mut stop_hook_runs = 0u32;
+        let mut mode = mode.to_string();
+        let mut tools = self.tools_now(&mode);
+        let mut offered: HashSet<String> = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+        let max_steps = match self.options.subagent {
+            Some(SubagentType::Explore) => EXPLORE_MAX_STEPS,
+            Some(SubagentType::GeneralPurpose) => SUBAGENT_MAX_STEPS,
+            None => self.settings["maxIterations"].as_u64().unwrap_or(160).max(1) as usize,
+        };
+        let (mut failures, mut empty_nudges, mut length_recoveries) = (0u32, 0u32, 0u32);
+        let mut forced_answer = String::new();
+        host.status("thinking");
+
+        let mut step = 0usize;
+        loop {
+            if cancel.is_cancelled() {
+                return Self::stopped(host);
+            }
+            if step >= max_steps && forced_answer.is_empty() {
+                forced_answer = format!("You reached the step limit of {max_steps} steps for this request.");
+            }
+            if failures >= MAX_CONSECUTIVE_FAILURES && forced_answer.is_empty() {
+                forced_answer = format!("The last {failures} tool calls all failed.");
+            }
+            let forcing = !forced_answer.is_empty();
+            if forcing {
+                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{forced_answer} Do not call any tool. Answer now with what you have found or done so far, say what is unfinished, and what the user can do next.</system-reminder>") }));
+            }
+            step += 1;
+            // Tools found with tool_search, and a mode that changed, show up from the next request on.
+            tools = self.tools_now(&mode);
+            offered = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+
+            let notes: Vec<String> = std::mem::take(&mut *self.guidance.lock().unwrap_or_else(|e| e.into_inner()));
+            for note in notes {
+                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>The user added this while you were working: {note}</system-reminder>") }));
+            }
+            let system = self.system_prompt(&mode, &tools, specialist);
+            let window = context_window(&self.settings);
+            let threshold = self.settings["contextCompactionThreshold"].as_f64().unwrap_or(0.75);
+            let output_budget = output_token_budget(window);
+            let tool_tokens = if forcing { 0 } else { estimate_tokens(&Value::Array(tools.clone()).to_string()) };
+            let allowance = ((window as f64 * threshold) as u64).saturating_sub(estimate_tokens(&system) + tool_tokens + output_budget);
+            if let Some(note) = self.compact(allowance.max(2000)) {
+                host.thinking(&note, false);
+            }
+
+            let mut messages = vec![json!({ "role": "system", "content": system })];
+            messages.extend(self.history.iter().cloned());
+            let request = ChatRequest {
+                messages,
+                tools: if forcing { Vec::new() } else { tools.clone() },
+                temperature: self.settings["temperature"].as_f64(),
+                max_tokens: Some(output_budget),
+                reasoning: self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string),
+            };
+            host.status("thinking");
+            let completion = match self.request_model(&request, host, cancel).await {
+                Ok(done) => done,
+                Err(ProviderError::Cancelled) => return Self::stopped(host),
+                Err(error) => {
+                    host.tool_progress(None);
+                    host.error(&error.to_string());
+                    host.status("error");
+                    return;
+                }
+            };
+            host.tool_progress(None);
+            let mut completion = completion;
+            // A server that reports no usage still gets a prompt size, marked as an estimate.
+            if let Some(metrics) = completion.metrics.as_mut() {
+                if metrics["promptTokens"].is_null() {
+                    let prompt = estimate_tokens(&Value::Array(request.messages.clone()).to_string()) + estimate_tokens(&Value::Array(request.tools.clone()).to_string());
+                    metrics["promptTokens"] = json!(prompt);
+                    metrics["totalTokens"] = json!(prompt + metrics["completionTokens"].as_u64().unwrap_or(0));
+                    metrics["promptTokensEstimated"] = json!(true);
+                }
+            }
+            if let Some(metrics) = &completion.metrics {
+                host.metrics(metrics);
+            }
+            if !completion.reasoning.trim().is_empty() {
+                host.thinking(&completion.reasoning, false);
+            }
+            if !completion.content.trim().is_empty() {
+                host.agent_message(&completion.content, false, completion.metrics.as_ref());
+            }
+
+            let mut assistant = json!({ "role": "assistant", "content": completion.content });
+            if !completion.tool_calls.is_empty() && !forcing {
+                assistant["tool_calls"] = Value::Array(
+                    completion.tool_calls.iter().map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.raw_arguments.clone().unwrap_or_else(|| c.parameters.to_string()) } })).collect(),
+                );
+            }
+            let has_calls = assistant["tool_calls"].is_array();
+            if has_calls || !completion.content.is_empty() {
+                self.history.push(assistant);
+            }
+
+            if !has_calls {
+                if forcing {
+                    break;
+                }
+                if completion.content.trim().is_empty() {
+                    empty_nudges += 1;
+                    if empty_nudges > MAX_EMPTY_NUDGES {
+                        host.error("The model answered with nothing, three times in a row. Try again, or choose another model in Settings.");
+                        host.status("error");
+                        return;
+                    }
+                    self.history.push(json!({ "role": "user", "content": "<system-reminder>Your last reply was empty. Continue the task, or give the final answer.</system-reminder>" }));
+                    continue;
+                }
+                if completion.stop_reason == "length" && length_recoveries < MAX_LENGTH_RECOVERIES {
+                    length_recoveries += 1;
+                    self.history.push(json!({ "role": "user", "content": "<system-reminder>Your reply was cut off at the output limit. Continue exactly where it stopped, in shorter pieces.</system-reminder>" }));
+                    continue;
+                }
+                // A Stop hook may send the agent back to work (exit code 2); twice at most.
+                if self.options.subagent.is_none() && stop_hook_runs < 2 && !super::hooks::hooks_for(&self.settings["hooks"], "Stop", None).is_empty() {
+                    let hook = self.run_hooks("Stop", json!({ "stop_hook_active": stop_hook_runs > 0 }), None).await;
+                    hook.warnings.iter().for_each(|w| host.thinking(w, false));
+                    if let Some(reason) = hook.blocked {
+                        stop_hook_runs += 1;
+                        host.thinking("A Stop hook asked the agent to continue.", false);
+                        self.history.push(json!({ "role": "user", "content": format!("A Stop hook says you are not done yet:\n{reason}\nFix this, then give your final answer.") }));
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            let cut_off = completion.stop_reason == "length";
+            let mut calls = completion.tool_calls;
+            let skipped = calls.len().saturating_sub(MAX_TOOL_CALLS_PER_RESPONSE);
+            calls.truncate(MAX_TOOL_CALLS_PER_RESPONSE);
+            let mut mode_switch: Option<String> = None;
+            let mut round_images: Vec<(String, String)> = Vec::new();
+            let mut pending: std::collections::VecDeque<ToolCall> = calls.into();
+            while let Some(first) = pending.pop_front() {
+                let mut group = vec![first];
+                if Self::is_explore_task(&group[0], &mode) {
+                    while pending.front().map(|c| Self::is_explore_task(c, &mode)).unwrap_or(false) {
+                        group.push(pending.pop_front().unwrap());
+                    }
+                }
+                if cancel.is_cancelled() {
+                    for call in group {
+                        self.history.push(json!({ "role": "tool", "tool_call_id": call.id, "content": "Error: The user interrupted the request." }));
+                    }
+                    continue;
+                }
+                host.status("tool");
+                for (call, result) in self.run_group(group, &mode, &offered, cut_off, host, cancel).await {
+                    round_images.extend(result.images.iter().cloned());
+                    if result.success {
+                        failures = 0;
+                    } else {
+                        failures += 1;
+                    }
+                    let text = if result.success { result.output.clone() } else { format!("Error: {}", result.error.clone().unwrap_or_else(|| "Tool failed.".into())) };
+                    self.history.push(json!({ "role": "tool", "tool_call_id": call.id, "content": cap_output(&text, TOOL_RESULT_CHAR_LIMIT) }));
+                    if call.name == "exit_plan_mode" && result.success {
+                        mode_switch = Some("agent".into());
+                    }
+                }
+            }
+            if !round_images.is_empty() && crate::settings::model_accepts_images(&self.settings) {
+                let mut parts = vec![json!({ "type": "text", "text": "Images from the tool calls above:" })];
+                for (url, caption) in round_images.drain(..) {
+                    parts.push(json!({ "type": "text", "text": caption }));
+                    parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+                }
+                self.history.push(json!({ "role": "user", "content": parts }));
+            }
+            if skipped > 0 {
+                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{skipped} more tool calls in your last reply were not run (the limit is {MAX_TOOL_CALLS_PER_RESPONSE} per reply). Call only what you need next.</system-reminder>") }));
+            }
+            if let Some(next) = mode_switch {
+                mode = next;
+                host.mode_changed(&mode);
+            }
+        }
+        host.status("idle");
+    }
+
+    fn stopped(host: &dyn Host) {
+        host.tool_progress(None);
+        host.status("idle");
+    }
+
+    fn system_prompt(&self, mode: &str, tools: &[Value], specialist: &str) -> String {
+        let names: Vec<String> = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+        let provider = active_provider(&self.settings);
+        let instructions = super::prompt::load_project_instructions(self.executor.root(), self.options.trusted, self.options.home.as_deref());
+        let shell = describe_shell();
+        let skills = if names.iter().any(|n| n == "load_skill") {
+            let catalog = super::skills::SkillStore::new(self.executor.root(), self.options.trusted, self.options.home.as_deref()).catalog();
+            if catalog.starts_with("No workspace or user skills") { String::new() } else { catalog }
+        } else {
+            String::new()
+        };
+        build_system_prompt(&PromptContext {
+            project_root: self.executor.root(),
+            model: provider.as_ref().map(|p| p.model.as_str()).unwrap_or(""),
+            shell: &shell,
+            mode,
+            tool_names: &names,
+            project_instructions: &instructions,
+            specialist_instructions: specialist,
+            host_name: &self.options.host_name,
+            file_part_lines: file_part_lines(output_token_budget(context_window(&self.settings))),
+            reserved_ports: &self.options.reserved_ports,
+            subagent: self.options.subagent.map(|k| k.name()),
+            skills_catalog: &skills,
+        })
+    }
+
+    /// One model request, tried again after a rate limit, a server error or a dropped connection.
+    async fn request_model(&self, request: &ChatRequest, host: &dyn Host, cancel: &CancellationToken) -> Result<Completion, ProviderError> {
+        let Some(provider) = active_provider(&self.settings) else {
+            return Err(ProviderError::Other("No model is set up. Open Settings and add a provider.".into()));
+        };
+        let stream = self.settings["streamResponses"] != json!(false);
+        let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
+        let mut attempt = 0;
+        loop {
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut on_delta = |delta: Delta| match delta {
+                Delta::Content(text) => {
+                    if last_emit.elapsed() >= Duration::from_millis(40) {
+                        last_emit = Instant::now();
+                        host.agent_message(&text, true, None);
+                    }
+                }
+                Delta::Reasoning(text) => {
+                    if last_emit.elapsed() >= Duration::from_millis(40) {
+                        last_emit = Instant::now();
+                        host.thinking(&text, true);
+                    }
+                }
+                Delta::ToolProgress { name, target, tokens } => host.tool_progress(Some(json!({ "name": name, "target": target, "tokens": tokens }))),
+            };
+            match complete(&self.client, &provider, request, stream, idle, cancel, &mut on_delta).await {
+                Ok(done) => return Ok(done),
+                Err(error) if error.retryable() && attempt < MAX_PROVIDER_RETRIES => {
+                    attempt += 1;
+                    host.thinking(&format!("The model server failed ({error}). Trying again ({attempt}/{MAX_PROVIDER_RETRIES})..."), false);
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        _ = tokio::time::sleep(self.options.retry_base * 2u32.pow(attempt - 1)) => {}
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Checks, asks, runs and reports one tool call. The returned result goes back to the model.
+    async fn run_one_tool(&mut self, call: &mut ToolCall, mode: &str, offered: &HashSet<String>, cut_off: bool, host: &dyn Host, cancel: &CancellationToken) -> ToolResult {
+        if let Some(blocked) = self.prepare_tool(call, mode, offered, cut_off, host).await {
+            return blocked;
+        }
+        let result = self.execute_tool(call, mode, host, cancel).await;
+        self.finish_tool(call, result, host)
+    }
+
+    fn call_signature(call: &ToolCall) -> String {
+        // A shell command is the same command whatever the model writes in its description (it rewords it each time when it loops).
+        let identity = if call.name == "run_terminal" { json!({ "command": call.parameters["command"], "cwd": call.parameters["cwd"] }) } else { call.parameters.clone() };
+        format!("{}:{identity}", call.name)
+    }
+
+    /// Everything before a call runs: schema check, repeat guard, permission. `Some` is the result of a call that must
+    /// not run (the model reads why); `None` means go ahead.
+    async fn prepare_tool(&mut self, call: &mut ToolCall, mode: &str, offered: &HashSet<String>, cut_off: bool, host: &dyn Host) -> Option<ToolResult> {
+        let file_path = call.parameters["file_path"].as_str().map(str::to_string);
+        let fail = |host: &dyn Host, call: &ToolCall, message: String, path: Option<&str>| {
+            host.tool_log(&call.name, &format!("Error: {message}"), path);
+            Some(ToolResult { success: false, error: Some(message), ..Default::default() })
+        };
+        if call.invalid_arguments && cut_off {
+            let limit = file_part_lines(output_token_budget(context_window(&self.settings)));
+            return fail(host, call, format!("Your reply was cut off at the output limit, so the arguments of {} were lost. Send it again in smaller pieces: for a large file use write_file in parts of at most {limit} lines, the later parts with append: true.", call.name), file_path.as_deref());
+        }
+        if let Some(problem) = validate_tool_call(call, offered, mode, &self.additional) {
+            return fail(host, call, problem, file_path.as_deref());
+        }
+        if call.name == "task" && self.options.subagent.is_some() {
+            return fail(host, call, "Sub-agents cannot launch further sub-agents.".into(), None);
+        }
+
+        // The same call again and again with the same result: hand back the earlier result and say to move on.
+        let shell = call.name == "run_terminal";
+        let signature = Self::call_signature(call);
+        let limit = if shell { MAX_IDENTICAL_SHELL_CALLS } else { MAX_IDENTICAL_CALLS };
+        if let Some((count, last)) = self.call_counts.get(&signature) {
+            if *count >= limit - 1 {
+                let shown: String = if last.chars().count() > MAX_REPEATED_RESULT_CHARS { format!("{}\n...[truncated]", last.chars().take(MAX_REPEATED_RESULT_CHARS).collect::<String>()) } else { last.clone() };
+                let message = format!("This exact {} call was already made {count} times in this request with the same result, shown again below. Do not call it again: use this result and move on to the next step (read a specific file, search for something else, or answer the user).\n\n{shown}", call.name);
+                host.tool_log(&call.name, &format!("Repeated call: returned the earlier result again ({count}x)."), file_path.as_deref());
+                return Some(ToolResult { success: false, error: Some(message), ..Default::default() });
+            }
+        }
+
+        if let Some(denial) = self.permission(call, mode, host).await {
+            return fail(host, call, denial, file_path.as_deref());
+        }
+        if !super::hooks::hooks_for(&self.settings["hooks"], "PreToolUse", Some(&call.name)).is_empty() {
+            let hook = self.run_hooks("PreToolUse", json!({ "tool_name": call.name, "tool_input": call.parameters }), Some(&call.name)).await;
+            hook.warnings.iter().for_each(|w| host.thinking(w, false));
+            if let Some(reason) = hook.blocked {
+                return fail(host, call, format!("A PreToolUse hook blocked this {} call: {reason}", call.name), file_path.as_deref());
+            }
+        }
+        host.tool_log(&call.name, "Executing...", file_path.as_deref());
+        None
+    }
+
+    /// Runs a call that passed `prepare_tool`. It only reads the agent, so several sub-agents can run at once.
+    /// Runs a call that passed `prepare_tool`, then the PostToolUse hooks: what they print is added to the result.
+    async fn execute_tool(&self, call: &ToolCall, mode: &str, host: &dyn Host, cancel: &CancellationToken) -> ToolResult {
+        let mut result = self.execute_tool_inner(call, mode, host, cancel).await;
+        if !super::hooks::hooks_for(&self.settings["hooks"], "PostToolUse", Some(&call.name)).is_empty() {
+            let response = if result.success { result.output.chars().take(4000).collect::<String>() } else { result.error.clone().unwrap_or_default() };
+            let payload = json!({ "tool_name": call.name, "tool_input": call.parameters, "tool_response": { "success": result.success, "output": response }, "file_path": result.file_path });
+            let hook = self.run_hooks("PostToolUse", payload, Some(&call.name)).await;
+            hook.warnings.iter().for_each(|w| host.thinking(w, false));
+            if let Some(extra) = hook.blocked.or(Some(hook.output).filter(|o| !o.is_empty())) {
+                let note = format!("\n\n[Hook output after {}]\n{extra}", call.name);
+                if result.success { result.output.push_str(&note) } else { result.error = Some(format!("{}{note}", result.error.unwrap_or_default())) }
+            }
+        }
+        result
+    }
+
+    async fn run_hooks(&self, event: &str, payload: Value, tool: Option<&str>) -> super::hooks::HookOutcome {
+        super::hooks::run_hooks(&self.settings["hooks"], event, payload, self.executor.root(), &self.options.env, tool).await
+    }
+
+    async fn execute_tool_inner(&self, call: &ToolCall, mode: &str, host: &dyn Host, cancel: &CancellationToken) -> ToolResult {
+        match call.name.as_str() {
+            "ask_user" => self.ask_user(call, host).await,
+            "exit_plan_mode" => self.exit_plan_mode(call, mode, host).await,
+            "task" => self.run_subagent(call, mode, host, cancel).await,
+            "browser" => {
+                let session = super::browser::shared(self.options.env.clone());
+                let result = super::browser::run_action(&session, &call.parameters, &self.options.browser_reserved).await;
+                ToolResult { success: result.success, output: result.output, error: result.error, images: result.images, ..Default::default() }
+            }
+            "tool_search" => self.search_deferred(call.parameters["query"].as_str().unwrap_or("")),
+            "web_fetch" => {
+                let page = self.executor.execute(call, cancel).await;
+                self.condense_page(call, page, cancel).await
+            }
+            name if self.mcp.as_ref().map(|m| m.has_tool(name)).unwrap_or(false) => {
+                let timeout = Duration::from_secs(self.settings["toolTimeoutSeconds"].as_u64().filter(|s| *s > 0).unwrap_or(600));
+                let (ok, text) = self.mcp.as_ref().unwrap().call(name, &call.parameters, timeout, cancel).await;
+                if ok { ToolResult { success: true, output: text, ..Default::default() } } else { ToolResult { success: false, error: Some(text), ..Default::default() } }
+            }
+            _ => self.executor.execute(call, cancel).await,
+        }
+    }
+    /// What the model asked of a fetched page: a long page is condensed to the answer by the model itself.
+    async fn condense_page(&self, call: &ToolCall, mut result: ToolResult, cancel: &CancellationToken) -> ToolResult {
+        if !result.success {
+            return result;
+        }
+        let question = call.parameters["prompt"].as_str().map(str::trim).unwrap_or("");
+        if !question.is_empty() && result.output.chars().count() > WEB_SUMMARY_THRESHOLD {
+            let page: String = result.output.chars().take(200_000).collect();
+            result.output = self.summarize(&page, question, cancel).await.unwrap_or_else(|| page.chars().take(20_000).collect());
+        }
+        result.output = cap_output(&result.output, super::web::WEB_FETCH_MAX_CHARS);
+        result
+    }
+
+    async fn summarize(&self, content: &str, question: &str, cancel: &CancellationToken) -> Option<String> {
+        let provider = active_provider(&self.settings)?;
+        let request = ChatRequest {
+            messages: vec![
+                json!({ "role": "system", "content": "You extract information from a web page. Answer only from the page content, quote exact values (code, versions, commands) verbatim, and say when the page does not contain the answer." }),
+                json!({ "role": "user", "content": format!("Web page content:\n<page>\n{content}\n</page>\n\n{question}") }),
+            ],
+            temperature: Some(0.0),
+            max_tokens: Some(4000),
+            ..Default::default()
+        };
+        let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
+        let done = complete(&self.client, &provider, &request, false, idle, cancel, &mut |_| {}).await.ok()?;
+        Some(done.content.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+
+    /// What happens after a call ran: the repeat counters, and what the page shows of the result.
+    fn finish_tool(&mut self, call: &ToolCall, result: ToolResult, host: &dyn Host) -> ToolResult {
+        let file_path = call.parameters["file_path"].as_str().map(str::to_string);
+        let shell = call.name == "run_terminal";
+        let signature = Self::call_signature(call);
+        let text = if result.success { result.output.clone() } else { format!("Error: {}", result.error.clone().unwrap_or_else(|| "Tool failed.".into())) };
+        let entry = self.call_counts.entry(signature.clone()).or_insert((0, String::new()));
+        if entry.1 == text { entry.0 += 1 } else { *entry = (1, text.clone()) }
+        // Something other than a read or a command may have changed what the earlier results showed.
+        if !is_read_only_tool(&call.name) && !shell {
+            self.call_counts.retain(|k, _| k == &signature);
+        }
+
+        let display = match call.name.as_str() {
+            "todo_write" if result.success => format_todos(&self.executor.todos()),
+            "run_terminal" if call.parameters["command"].is_string() => format!("$ {}\n{text}", call.parameters["command"].as_str().unwrap_or("").replace('\n', "\n$ ")),
+            "exit_plan_mode" => format!("{}\n\n{}", if result.success { "Plan approved" } else { "Plan not approved" }, call.parameters["plan"].as_str().unwrap_or("")),
+            "task" => format!("{}\n\n{text}", subagent_label(call)),
+            "grep" if result.success && call.parameters["pattern"].is_string() => {
+                let mut lines = text.split('\n');
+                format!("{} · /{}/\n{}", lines.next().unwrap_or(""), call.parameters["pattern"].as_str().unwrap_or(""), lines.collect::<Vec<_>>().join("\n"))
+            }
+            _ => text,
+        };
+        host.tool_log(&call.name, &display, result.file_path.as_deref().or(file_path.as_deref()));
+        if result.success {
+            if let Some(change) = &result.change {
+                host.file_change(change);
+            }
+        }
+        result
+    }
+
+    fn is_explore_task(call: &ToolCall, mode: &str) -> bool {
+        call.name == "task" && resolve_subagent_type(call, mode) == SubagentType::Explore
+    }
+
+    /// The calls of one reply, in order. Consecutive explore sub-agents run at the same time; everything else one by one.
+    async fn run_group(&mut self, mut group: Vec<ToolCall>, mode: &str, offered: &HashSet<String>, cut_off: bool, host: &dyn Host, cancel: &CancellationToken) -> Vec<(ToolCall, ToolResult)> {
+        if group.len() == 1 {
+            let result = self.run_one_tool(&mut group[0], mode, offered, cut_off, host, cancel).await;
+            return vec![(group.remove(0), result)];
+        }
+        let mut blocked: Vec<Option<ToolResult>> = Vec::new();
+        for call in group.iter_mut() {
+            blocked.push(self.prepare_tool(call, mode, offered, cut_off, host).await);
+        }
+        let shared: &Agent = &*self;
+        let runs = group.iter().zip(blocked.iter()).map(|(call, blocked)| async move { if blocked.is_some() { None } else { Some(shared.execute_tool(call, mode, host, cancel).await) } });
+        let executed = futures::future::join_all(runs).await;
+        let mut out = Vec::new();
+        for ((call, blocked), ran) in group.into_iter().zip(blocked).zip(executed) {
+            let result = match (blocked, ran) {
+                (Some(result), _) => result,
+                (None, Some(result)) => self.finish_tool(&call, result, host),
+                (None, None) => ToolResult::default(),
+            };
+            out.push((call, result));
+        }
+        out
+    }
+
+    /// Runs a sub-agent with its own fresh context and returns its final report.
+    fn run_subagent<'a>(&'a self, call: &'a ToolCall, mode: &'a str, host: &'a dyn Host, cancel: &'a CancellationToken) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+        // Boxed: an agent runs agents, so its future contains itself.
+        Box::pin(async move {
+        let kind = resolve_subagent_type(call, mode);
+        let label = subagent_label(call);
+        let prompt = call.parameters["prompt"].as_str().unwrap_or("").to_string();
+        let mut settings = self.settings.clone();
+        settings["streamResponses"] = json!(false);
+        let options = AgentOptions { subagent: Some(kind), ..self.options.clone() };
+        let mut child = Agent::new(self.executor.root().to_path_buf(), settings, options, self.shells.clone());
+        if kind == SubagentType::GeneralPurpose {
+            child.set_mcp(self.mcp.clone());
+        }
+        let relay = SubagentHost { parent: host, label: label.clone(), report: std::sync::Mutex::new(String::new()), failure: std::sync::Mutex::new(String::new()) };
+        host.tool_log("task", &format!("[sub-agent: {label}] Started ({})", kind.name()), None);
+        // Stop does not wait for a sub-agent to finish its current step: its token is a child of the parent's.
+        let token = cancel.child_token();
+        child.run(&prompt, "agent", &[], "", &relay, &token).await;
+        if cancel.is_cancelled() {
+            return ToolResult { success: false, error: Some("The sub-agent was interrupted by the user.".into()), ..Default::default() };
+        }
+        let report = relay.report.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if report.is_empty() {
+            let failure = relay.failure.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            return ToolResult { success: false, error: Some(format!("The sub-agent finished without a report.{}", if failure.is_empty() { String::new() } else { format!(" Last error: {failure}") })), ..Default::default() };
+        }
+        ToolResult { success: true, output: report, ..Default::default() }
+        })
+    }
+
+    /// `None` when the call may run, else why not (the model reads it).
+    async fn permission(&self, call: &ToolCall, mode: &str, host: &dyn Host) -> Option<String> {
+        let mut read_only = is_read_only_tool(&call.name);
+        let browser_kind = (call.name == "browser").then(|| super::browser::action_kind(&call.parameters));
+        if let Some(kind) = browser_kind {
+            read_only = kind == super::browser::Kind::Read;
+        }
+        if call.name == "run_terminal" {
+            let command = call.parameters["command"].as_str().unwrap_or("");
+            let assessment = assess_command(command);
+            if assessment.decision == Decision::Deny {
+                return Some(format!("Command refused for safety: {}", assessment.reason.unwrap_or_default()));
+            }
+            read_only = assessment.decision == Decision::ReadOnly && call.parameters["run_in_background"] != json!(true);
+        }
+        // Read-only modes may still look things up on the web (with the user's approval), but change nothing.
+        if is_read_only_mode(mode) && !read_only && !matches!(call.name.as_str(), "web_fetch" | "web_search") && browser_kind != Some(super::browser::Kind::Navigate) {
+            return Some(format!("{} is not available in {} mode. Present your plan or findings instead.", call.name, mode.trim_start_matches("builtin:")));
+        }
+        let mut meta = ApprovalMeta { read_only, description: describe_call(call), ..Default::default() };
+        if !read_only {
+            meta.scope = approval_scope(call);
+            if call.name == "install_skill" {
+                // Installing code that steers the agent is never covered by a session grant.
+                meta.scope = None;
+                meta.description = self.skill_summary(call.parameters["skill_id"].as_str().unwrap_or("")).await;
+            }
+            if matches!(call.name.as_str(), "edit_file" | "multi_replace_string_in_file" | "write_file" | "delete_file") {
+                meta.preview = self.executor.preview_change(call);
+            }
+        }
+        let decision = host.approve(&call.name, &call.parameters, &meta).await;
+        if decision.approved {
+            return None;
+        }
+        Some(match decision.feedback.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+            Some(feedback) => format!("The user doesn't want to proceed with this {} call. The tool use was rejected and nothing was changed. The user said:\n{feedback}\nFollow these instructions in your next step.", call.name),
+            None => format!("The user denied permission to run {}. The tool use was rejected and nothing was changed. Do not retry the same action; continue with a different approach, or ask the user how to proceed.", call.name),
+        })
+    }
+
+    async fn ask_user(&self, call: &ToolCall, host: &dyn Host) -> ToolResult {
+        let question = call.parameters["question"].as_str().unwrap_or("").trim().to_string();
+        let options: Vec<Value> = call.parameters["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| match o {
+                Value::String(label) => Some(json!({ "label": label })),
+                other => other["label"].as_str().filter(|l| !l.is_empty()).map(|l| json!({ "label": l, "description": other["description"] })),
+            })
+            .collect();
+        match host.ask_user(&question, &options, call.parameters["multi_select"] == json!(true)).await {
+            Some(answer) if !answer.is_empty() => ToolResult { success: true, output: format!("The user answered \"{question}\": {answer}"), ..Default::default() },
+            _ => ToolResult { success: false, error: Some("The user dismissed the question without answering. Choose a sensible default, state it, and continue.".into()), ..Default::default() },
+        }
+    }
+
+    async fn exit_plan_mode(&self, call: &ToolCall, mode: &str, host: &dyn Host) -> ToolResult {
+        let plan = call.parameters["plan"].as_str().unwrap_or("").trim().to_string();
+        let fail = |error: &str| ToolResult { success: false, error: Some(error.into()), ..Default::default() };
+        if mode != "plan" {
+            return fail("exit_plan_mode is only available in plan mode. You can already make changes; continue with the task.");
+        }
+        if plan.is_empty() {
+            return fail("InputValidationError: plan must contain the implementation plan.");
+        }
+        let (approved, feedback) = host.plan_approval(&plan).await;
+        let feedback = feedback.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+        if approved {
+            let added = feedback.map(|f| format!("\nThe user added: {f}")).unwrap_or_default();
+            return ToolResult { success: true, output: format!("User has approved your plan. Plan mode is over: you can now edit files and run commands. Start implementing it now, beginning with a todo list that tracks the plan's steps.{added}\n\n## Approved plan\n{plan}"), ..Default::default() };
+        }
+        match feedback {
+            Some(f) => fail(&format!("The user wants to keep planning and did not approve the plan. Their feedback:\n{f}\nRevise the plan accordingly (investigate more if needed), then call exit_plan_mode again.")),
+            None => fail("The user did not approve the plan. Stop here and wait for their instructions."),
+        }
+    }
+}
+
+/// What a sub-agent shows of itself in its parent's log: its steps as "[sub-agent: label] ...", file changes and
+/// approvals as the parent's own. It never asks the user questions: the parent does.
+struct SubagentHost<'a> {
+    parent: &'a dyn Host,
+    label: String,
+    report: Mutex<String>,
+    failure: Mutex<String>,
+}
+
+#[async_trait]
+impl Host for SubagentHost<'_> {
+    fn agent_message(&self, content: &str, streaming: bool, _: Option<&Value>) {
+        if streaming || content.trim().is_empty() || content == "Stopped by user." {
+            return;
+        }
+        let report = content.trim().to_string();
+        // What it says between its tool calls shows in its card, in order; the page drops the last one when it turns
+        // out to be the final report (shown separately).
+        self.parent.tool_log("subagent_message", &format!("[sub-agent: {}] {report}", self.label), None);
+        *self.report.lock().unwrap_or_else(|e| e.into_inner()) = report;
+    }
+    fn thinking(&self, _: &str, _: bool) {}
+    fn tool_progress(&self, _: Option<Value>) {}
+    fn tool_log(&self, tool: &str, content: &str, file_path: Option<&str>) {
+        if content != "Executing..." {
+            self.parent.tool_log(tool, &format!("[sub-agent: {}] {content}", self.label), file_path);
+        }
+    }
+    fn file_change(&self, change: &Value) {
+        self.parent.file_change(change);
+    }
+    fn status(&self, _: &str) {}
+    fn error(&self, message: &str) {
+        *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = message.to_string();
+    }
+    fn metrics(&self, _: &Value) {}
+    fn mode_changed(&self, _: &str) {}
+    async fn approve(&self, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval {
+        self.parent.approve(tool, parameters, meta).await
+    }
+    async fn ask_user(&self, _: &str, _: &[Value], _: bool) -> Option<String> {
+        None
+    }
+    async fn plan_approval(&self, _: &str) -> (bool, Option<String>) {
+        (false, None)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::settings::default_settings;
+    use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
+    use std::sync::Mutex;
+
+    /// A model server that answers from a script and records what it was asked.
+    #[derive(Clone)]
+    struct Fake {
+        replies: Arc<Mutex<Vec<(u16, String)>>>,
+        seen: Arc<Mutex<Vec<Value>>>,
+    }
+
+    fn sse(chunks: Vec<Value>) -> String {
+        chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n"
+    }
+
+    pub fn text_reply(text: &str) -> (u16, String) {
+        (200, sse(vec![json!({ "choices": [{ "delta": { "content": text } }] }), json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }], "usage": { "prompt_tokens": 10, "completion_tokens": 4 } })]))
+    }
+
+    pub fn tool_reply(calls: Vec<(&str, &str, Value)>) -> (u16, String) {
+        let deltas: Vec<Value> = calls.iter().enumerate().map(|(i, (id, name, args))| json!({ "index": i, "id": id, "function": { "name": name, "arguments": args.to_string() } })).collect();
+        (200, sse(vec![json!({ "choices": [{ "delta": { "tool_calls": deltas } }] }), json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })]))
+    }
+
+    async fn handler(State(fake): State<Fake>, Json(body): Json<Value>) -> impl IntoResponse {
+        fake.seen.lock().unwrap().push(body);
+        let (status, text) = {
+            let mut replies = fake.replies.lock().unwrap();
+            if replies.is_empty() { text_reply("(script ended)") } else { replies.remove(0) }
+        };
+        (axum::http::StatusCode::from_u16(status).unwrap(), [("content-type", "text/event-stream")], text)
+    }
+
+    pub async fn fake_server(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let fake = Fake { replies: Arc::new(Mutex::new(replies)), seen: Arc::new(Mutex::new(Vec::new())) };
+        let seen = fake.seen.clone();
+        let app = Router::new().route("/v1/chat/completions", post(handler)).with_state(fake);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/v1"), seen)
+    }
+
+    /// Records everything the agent reports and answers approvals by rule.
+    #[derive(Default)]
+    pub struct Recorder {
+        pub events: Mutex<Vec<String>>,
+        pub approvals: Mutex<Vec<(String, ApprovalMeta)>>,
+        pub approve_all: bool,
+        pub refuse_with: Option<String>,
+        pub answer: Option<String>,
+        pub plan_ok: bool,
+    }
+
+    impl Recorder {
+        pub fn log(&self, line: String) {
+            self.events.lock().unwrap().push(line);
+        }
+        pub fn lines(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Host for Recorder {
+        fn agent_message(&self, content: &str, streaming: bool, _: Option<&Value>) {
+            if !streaming {
+                self.log(format!("message:{content}"));
+            }
+        }
+        fn thinking(&self, content: &str, streaming: bool) {
+            if !streaming {
+                self.log(format!("thinking:{content}"));
+            }
+        }
+        fn tool_progress(&self, _: Option<Value>) {}
+        fn tool_log(&self, tool: &str, content: &str, _: Option<&str>) {
+            if content != "Executing..." {
+                self.log(format!("tool:{tool}:{content}"));
+            }
+        }
+        fn file_change(&self, change: &Value) {
+            self.log(format!("change:{}", change["filePath"].as_str().unwrap_or("")));
+        }
+        fn status(&self, status: &str) {
+            self.log(format!("status:{status}"));
+        }
+        fn error(&self, message: &str) {
+            self.log(format!("error:{message}"));
+        }
+        fn metrics(&self, _: &Value) {}
+        fn mode_changed(&self, mode: &str) {
+            self.log(format!("mode:{mode}"));
+        }
+        async fn approve(&self, tool: &str, _: &Value, meta: &ApprovalMeta) -> Approval {
+            self.approvals.lock().unwrap().push((tool.to_string(), meta.clone()));
+            if meta.read_only || self.approve_all {
+                Approval { approved: true, feedback: None }
+            } else {
+                Approval { approved: false, feedback: self.refuse_with.clone() }
+            }
+        }
+        async fn ask_user(&self, _: &str, _: &[Value], _: bool) -> Option<String> {
+            self.answer.clone()
+        }
+        async fn plan_approval(&self, _: &str) -> (bool, Option<String>) {
+            (self.plan_ok, None)
+        }
+    }
+
+    pub fn agent_for(base: &str, name: &str) -> (Agent, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arzeno-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut settings = default_settings();
+        settings["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "test-model", "apiKey": "" }]);
+        settings["activeProviderId"] = json!("fake");
+        let options = AgentOptions { env: std::env::vars().collect(), shell_owner: "c1".into(), host_name: "the Arzeno web app".into(), reserved_ports: vec![8765], trusted: true, home: None, retry_base: Duration::from_millis(5), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
+        (Agent::new(root.clone(), settings, options, Default::default()), root)
+    }
+
+    async fn run(agent: &mut Agent, host: &Recorder, prompt: &str, mode: &str) {
+        agent.run(prompt, mode, &[], "", host, &CancellationToken::new()).await;
+    }
+
+    #[tokio::test]
+    async fn a_plain_answer_streams_and_ends() {
+        let (base, seen) = fake_server(vec![text_reply("Hello there")]).await;
+        let (mut agent, _) = agent_for(&base, "plain");
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        assert_eq!(host.lines(), ["status:thinking", "status:thinking", "message:Hello there", "status:idle"]);
+        let body = seen.lock().unwrap()[0].clone();
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("You are Arzeno"));
+        assert_eq!(body["messages"][1], json!({ "role": "user", "content": "hi" }));
+        assert!(body["tools"].as_array().unwrap().len() >= 10, "agent mode offers every tool");
+        assert_eq!(agent.history().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_model_reads_edits_and_the_user_approves_the_edit() {
+        let (base, seen) = fake_server(vec![
+            tool_reply(vec![("c1", "read_file", json!({ "file_path": "a.txt" }))]),
+            tool_reply(vec![("c2", "edit_file", json!({ "file_path": "a.txt", "old_string": "one", "new_string": "two" }))]),
+            text_reply("Changed it."),
+        ])
+        .await;
+        let (mut agent, root) = agent_for(&base, "edit");
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "change one to two", "agent").await;
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "two\n");
+        let lines = host.lines();
+        assert!(lines.contains(&"change:a.txt".to_string()) && lines.contains(&"message:Changed it.".to_string()) && lines.last() == Some(&"status:idle".to_string()), "{lines:?}");
+        let approvals = host.approvals.lock().unwrap();
+        let edit = approvals.iter().find(|(t, _)| t == "edit_file").unwrap();
+        assert!(!edit.1.read_only && edit.1.scope == Some(("edits".into(), "file edits".into())));
+        assert_eq!(edit.1.preview.as_ref().unwrap()["newContent"], "two\n", "the card can show the diff before anything is written");
+        assert!(approvals.iter().any(|(t, m)| t == "read_file" && m.read_only));
+        // The third request carries both tool results back to the model.
+        let third = seen.lock().unwrap()[2].clone();
+        let roles: Vec<&str> = third["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant", "tool"]);
+        assert_eq!(third["messages"][3]["tool_call_id"], "c1");
+        assert!(third["messages"][3]["content"].as_str().unwrap().contains("     1\tone"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_edit_changes_nothing_and_the_model_hears_why() {
+        let (base, seen) = fake_server(vec![
+            tool_reply(vec![("c1", "write_file", json!({ "file_path": "new.txt", "content": "x" }))]),
+            text_reply("Understood."),
+        ])
+        .await;
+        let (mut agent, root) = agent_for(&base, "refuse");
+        let host = Recorder { refuse_with: Some("use b.txt instead".into()), ..Default::default() };
+        run(&mut agent, &host, "write a file", "agent").await;
+        assert!(!root.join("new.txt").exists());
+        let second = seen.lock().unwrap()[1].clone();
+        let result = second["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(result.contains("The user said:\nuse b.txt instead") && result.contains("nothing was changed"), "{result}");
+        assert!(host.lines().iter().any(|l| l.starts_with("tool:write_file:Error: The user doesn't want to proceed")));
+    }
+
+    #[tokio::test]
+    async fn read_only_modes_cannot_change_anything() {
+        let (base, seen) = fake_server(vec![tool_reply(vec![("c1", "write_file", json!({ "file_path": "x.txt", "content": "x" }))]), text_reply("Here is what I would do.")]).await;
+        let (mut agent, root) = agent_for(&base, "ask");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "add a file", "ask").await;
+        assert!(!root.join("x.txt").exists());
+        assert!(host.approvals.lock().unwrap().is_empty(), "a tool the mode does not offer is refused before anyone is asked");
+        let first = seen.lock().unwrap()[0].clone();
+        let offered: Vec<&str> = first["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(offered, ["read_file", "glob", "grep", "list_directory"]);
+        assert!(first["messages"][0]["content"].as_str().unwrap().contains("# Ask mode"));
+        assert!(host.lines().iter().any(|l| l.contains("write_file is not available in ask mode")));
+    }
+
+    #[tokio::test]
+    async fn shell_commands_ask_unless_they_only_read() {
+        let (base, _) = fake_server(vec![
+            tool_reply(vec![("c1", "run_terminal", json!({ "command": "git status" })), ("c2", "run_terminal", json!({ "command": "echo hi > out.txt" })), ("c3", "run_terminal", json!({ "command": "sudo rm -rf /" }))]),
+            text_reply("done"),
+        ])
+        .await;
+        let (mut agent, root) = agent_for(&base, "shell");
+        let host = Recorder::default();
+        run(&mut agent, &host, "run things", "agent").await;
+        let approvals = host.approvals.lock().unwrap();
+        let by_command: Vec<(bool, Option<String>)> = approvals.iter().map(|(_, m)| (m.read_only, m.scope.as_ref().map(|s| s.0.clone()))).collect();
+        assert_eq!(by_command.len(), 2, "the catastrophic command is refused without asking anyone");
+        assert!(by_command[0].0 && !by_command[1].0);
+        assert!(!root.join("out.txt").exists(), "the refused redirect did not run");
+        assert!(host.lines().iter().any(|l| l.contains("Command refused for safety: ")));
+    }
+
+    #[tokio::test]
+    async fn ask_user_and_plan_mode_hand_decisions_to_the_user() {
+        let (base, seen) = fake_server(vec![
+            tool_reply(vec![("c1", "ask_user", json!({ "question": "Which db?", "options": [{ "label": "sqlite" }, { "label": "postgres" }] }))]),
+            tool_reply(vec![("c2", "exit_plan_mode", json!({ "plan": "1. do it" }))]),
+            tool_reply(vec![("c3", "write_file", json!({ "file_path": "done.txt", "content": "ok" }))]),
+            text_reply("Finished."),
+        ])
+        .await;
+        let (mut agent, root) = agent_for(&base, "plan");
+        let host = Recorder { answer: Some("sqlite".into()), plan_ok: true, approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "plan then build", "plan").await;
+        let lines = host.lines();
+        assert!(lines.contains(&"mode:agent".to_string()), "approving the plan leaves plan mode: {lines:?}");
+        assert!(root.join("done.txt").exists(), "and the model can write now");
+        let requests = seen.lock().unwrap().clone();
+        assert!(requests[0]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "exit_plan_mode"));
+        let third_tools: Vec<&str> = requests[2]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert!(third_tools.contains(&"write_file") && !third_tools.contains(&"exit_plan_mode"));
+        let second_messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(second_messages.last().unwrap()["content"], "The user answered \"Which db?\": sqlite");
+        let third_messages = requests[2]["messages"].as_array().unwrap();
+        assert!(third_messages.last().unwrap()["content"].as_str().unwrap().starts_with("User has approved your plan"));
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_question_and_a_refused_plan_are_explained_to_the_model() {
+        let (base, seen) = fake_server(vec![tool_reply(vec![("c1", "ask_user", json!({ "question": "?", "options": ["a", "b"] }))]), tool_reply(vec![("c2", "exit_plan_mode", json!({ "plan": "p" }))]), text_reply("ok")]).await;
+        let (mut agent, _) = agent_for(&base, "dismiss");
+        let host = Recorder::default();
+        run(&mut agent, &host, "go", "plan").await;
+        let requests = seen.lock().unwrap().clone();
+        assert!(requests[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("dismissed the question"));
+        assert!(requests[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("did not approve the plan"));
+    }
+
+    #[tokio::test]
+    async fn an_identical_call_is_not_run_over_and_over() {
+        let same = || tool_reply(vec![("c", "list_directory", json!({}))]);
+        let mut script: Vec<(u16, String)> = (0..12).map(|_| same()).collect();
+        script.push(text_reply("stop"));
+        let (base, seen) = fake_server(script).await;
+        let (mut agent, _) = agent_for(&base, "repeat");
+        let host = Recorder::default();
+        run(&mut agent, &host, "loop", "agent").await;
+        let repeated = host.lines().iter().filter(|l| l.contains("Repeated call")).count();
+        assert!(repeated >= 2, "after nine identical results the call is answered with the earlier result: {repeated}");
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        assert!(last["messages"].to_string().contains("was already made 9 times"));
+    }
+
+    #[tokio::test]
+    async fn too_many_failures_end_the_run_with_a_final_answer() {
+        let bad = || tool_reply(vec![("c", "read_file", json!({ "file_path": "missing.txt" }))]);
+        let mut script: Vec<(u16, String)> = Vec::new();
+        for i in 0..10 {
+            script.push(tool_reply(vec![("c", "read_file", json!({ "file_path": format!("missing{i}.txt") }))]));
+        }
+        let _ = bad;
+        script.push(text_reply("I could not find the files."));
+        let (base, seen) = fake_server(script).await;
+        let (mut agent, _) = agent_for(&base, "failures");
+        let host = Recorder::default();
+        run(&mut agent, &host, "read stuff", "agent").await;
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        assert!(last.get("tools").is_none(), "the last request is sent without tools");
+        assert!(last["messages"].to_string().contains("The last 10 tool calls all failed"));
+        assert!(host.lines().contains(&"message:I could not find the files.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn server_errors_are_retried_and_a_bad_key_is_reported() {
+        let (base, seen) = fake_server(vec![(503, "{\"error\":{\"message\":\"overloaded\"}}".into()), (503, "overloaded".into()), text_reply("back")]).await;
+        let (mut agent, _) = agent_for(&base, "retry");
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert!(host.lines().contains(&"message:back".to_string()) && host.lines().iter().any(|l| l.contains("Trying again (2/4)")));
+
+        let (base, seen) = fake_server(vec![(401, "{\"error\":{\"message\":\"Invalid API key\"}}".into())]).await;
+        let (mut agent, _) = agent_for(&base, "badkey");
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        assert_eq!(seen.lock().unwrap().len(), 1, "a refused key is not retried");
+        assert!(host.lines().contains(&"error:Invalid API key (HTTP 401)".to_string()) && host.lines().last() == Some(&"status:error".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_missing_model_is_explained() {
+        let (mut agent, _) = agent_for("http://127.0.0.1:9/v1", "nomodel");
+        let mut settings = agent.settings.clone();
+        settings["providers"][0]["model"] = json!("");
+        agent.update_settings(settings);
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        assert!(host.lines().iter().any(|l| l.contains("has no model")));
+        let (mut unreachable, _) = agent_for("http://127.0.0.1:9/v1", "down");
+        unreachable.options.retry_base = Duration::from_millis(1);
+        let host = Recorder::default();
+        run(&mut unreachable, &host, "hi", "agent").await;
+        assert!(host.lines().iter().any(|l| l.starts_with("error:Could not reach http://127.0.0.1:9/v1")), "{:?}", host.lines());
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_running_command_and_the_run() {
+        let sleep = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
+        let (base, _) = fake_server(vec![tool_reply(vec![("c1", "run_terminal", json!({ "command": sleep }))]), text_reply("never")]).await;
+        let (mut agent, _) = agent_for(&base, "stop");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        let cancel = CancellationToken::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            stopper.cancel();
+        });
+        let started = Instant::now();
+        agent.run("sleep", "agent", &[], "", &host, &cancel).await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(host.lines().last(), Some(&"status:idle".to_string()));
+        assert!(!host.lines().contains(&"message:never".to_string()));
+    }
+
+    #[tokio::test]
+    async fn arguments_cut_off_at_the_output_limit_tell_the_model_to_write_in_parts() {
+        let cut = (200, sse(vec![json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c", "function": { "name": "write_file", "arguments": "{\"file_path\":\"big.txt\",\"content\":\"abc" } }] }, "finish_reason": "length" }] })]));
+        let (base, seen) = fake_server(vec![cut, text_reply("ok")]).await;
+        let (mut agent, root) = agent_for(&base, "cut");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "big file", "agent").await;
+        assert!(!root.join("big.txt").exists());
+        let second = seen.lock().unwrap()[1].clone();
+        let note = second["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(note.contains("cut off at the output limit") && note.contains("append: true"), "{note}");
+    }
+
+    #[test]
+    fn old_tool_results_are_cleared_then_old_steps_dropped_to_fit() {
+        let (mut agent, _) = {
+            let dir = std::env::temp_dir().join("arzeno-compact");
+            std::fs::create_dir_all(&dir).unwrap();
+            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
+            (Agent::new(dir.clone(), default_settings(), options, Default::default()), dir)
+        };
+        agent.history.push(json!({ "role": "user", "content": "task" }));
+        for i in 0..20 {
+            agent.history.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }));
+            agent.history.push(json!({ "role": "tool", "tool_call_id": format!("c{i}"), "content": "x".repeat(4000) }));
+        }
+        assert!(agent.compact(1_000_000).is_none(), "under budget: nothing happens");
+        let note = agent.compact(4500).unwrap();
+        assert!(note.contains("old tool results cleared") && note.contains("dropped"), "{note}");
+        assert_eq!(agent.history[0]["content"], "task", "the first request stays");
+        assert!(agent.history[1]["content"].as_str().unwrap().contains("Earlier steps"));
+        assert_ne!(agent.history[2]["role"], "tool", "a result never starts the history without its call");
+        assert!(agent.history.iter().map(message_tokens).sum::<u64>() <= 4500 + 400);
+        let kept = agent.history.last().unwrap();
+        assert_eq!(kept["role"], "tool");
+        assert!(!kept["content"].as_str().unwrap().starts_with(CLEARED_MARKER), "the newest results stay whole");
+    }
+
+    #[test]
+    fn attachments_reach_the_model_as_text_or_paths() {
+        let content = build_user_content("look", &[json!({ "kind": "pasted-text", "path": "paste.txt", "content": "hello" }), json!({ "kind": "file", "path": "src/a.rs" }), json!({ "kind": "folder", "path": "docs" }), json!({ "kind": "element", "path": "button", "content": "<b>x</b>" })]);
+        assert!(content.starts_with("look\n\n<attachment kind=\"pasted-text\" name=\"paste.txt\">\nhello\n</attachment>"));
+        assert!(content.contains("Attached file: src/a.rs (read it with read_file)") && content.contains("Attached folder: docs") && content.contains("kind=\"element\""));
+        assert_eq!(build_user_content("plain", &[]), "plain");
+    }
+
+    #[tokio::test]
+    async fn a_restored_conversation_continues_where_it_left_off() {
+        let (base, seen) = fake_server(vec![text_reply("The answer is 4.")]).await;
+        let (mut agent, _) = agent_for(&base, "restore");
+        agent.restore(&[json!({ "role": "user", "content": "what is 2+2" }), json!({ "role": "agent", "content": "4" }), json!({ "role": "thinking", "content": "hm" })]);
+        let host = Recorder::default();
+        run(&mut agent, &host, "and doubled?", "agent").await;
+        let body = seen.lock().unwrap()[0].clone();
+        let roles: Vec<&str> = body["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"], "thinking is not part of the model's history");
+    }
+
+    // ===== Sub-agents =====
+
+    /// The scripted event stream as the single JSON answer a server gives when the request says `stream: false`.
+    fn sse_to_json(text: &str) -> String {
+        let (mut content, mut finish, mut usage) = (String::new(), Value::Null, Value::Null);
+        let mut calls: std::collections::BTreeMap<u64, (String, String, String)> = Default::default();
+        for line in text.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|l| *l != "[DONE]") {
+            let chunk: Value = serde_json::from_str(line).unwrap();
+            if let Some(t) = chunk["choices"][0]["delta"]["content"].as_str() {
+                content.push_str(t);
+            }
+            for call in chunk["choices"][0]["delta"]["tool_calls"].as_array().into_iter().flatten() {
+                let entry = calls.entry(call["index"].as_u64().unwrap_or(0)).or_default();
+                if let Some(id) = call["id"].as_str() { entry.0 = id.into(); }
+                if let Some(name) = call["function"]["name"].as_str() { entry.1 = name.into(); }
+                entry.2.push_str(call["function"]["arguments"].as_str().unwrap_or(""));
+            }
+            if !chunk["choices"][0]["finish_reason"].is_null() { finish = chunk["choices"][0]["finish_reason"].clone(); }
+            if chunk["usage"].is_object() { usage = chunk["usage"].clone(); }
+        }
+        let tool_calls: Vec<Value> = calls.into_values().map(|(id, name, arguments)| json!({ "id": id, "type": "function", "function": { "name": name, "arguments": arguments } })).collect();
+        json!({ "choices": [{ "message": { "role": "assistant", "content": content, "tool_calls": if tool_calls.is_empty() { Value::Null } else { Value::Array(tool_calls) } }, "finish_reason": finish }], "usage": usage }).to_string()
+    }
+
+    type Router2 = Arc<dyn Fn(&Value) -> (u16, String, u64) + Send + Sync>;
+
+    /// A model server that decides each answer from the request (parent and children are told apart by their prompts).
+    pub(crate) async fn smart_server(decide: impl Fn(&Value) -> (u16, String, u64) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let state: (Router2, Arc<Mutex<Vec<Value>>>) = (Arc::new(decide), seen.clone());
+        async fn handler(State(state): State<(Router2, Arc<Mutex<Vec<Value>>>)>, Json(body): Json<Value>) -> impl IntoResponse {
+            state.1.lock().unwrap().push(body.clone());
+            let (status, text, delay) = (state.0)(&body);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if body["stream"] == false && status == 200 {
+                return (axum::http::StatusCode::OK, [("content-type", "application/json")], sse_to_json(&text));
+            }
+            (axum::http::StatusCode::from_u16(status).unwrap(), [("content-type", "text/event-stream")], text)
+        }
+        let app = Router::new().route("/v1/chat/completions", post(handler)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/v1"), seen)
+    }
+
+    fn is_child(body: &Value) -> bool {
+        body["messages"][0]["content"].as_str().unwrap_or("").contains("sub-agent launched by Arzeno")
+    }
+
+    fn has_tool_result(body: &Value) -> bool {
+        body["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool")
+    }
+
+    fn tools_of(body: &Value) -> Vec<String> {
+        body["tools"].as_array().map(|t| t.iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn an_explore_sub_agent_searches_in_a_fresh_context_and_returns_its_report() {
+        let (base, seen) = smart_server(|body| {
+            let reply = if is_child(body) {
+                if has_tool_result(body) { text_reply("main is defined in src/main.rs:1") } else { tool_reply(vec![("g1", "grep", json!({ "pattern": "fn main", "output_mode": "content" }))]) }
+            } else if has_tool_result(body) {
+                text_reply("The entry point is src/main.rs.")
+            } else {
+                tool_reply(vec![("t1", "task", json!({ "description": "Find main", "prompt": "Where is the main function? Report file:line.", "subagent_type": "explore" }))])
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, root) = agent_for(&base, "sub-explore");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let host = Recorder::default();
+        run(&mut agent, &host, "where does the program start?", "agent").await;
+        let lines = host.lines();
+        assert!(lines.contains(&"tool:task:[sub-agent: Find main] Started (explore)".to_string()), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("tool:grep:[sub-agent: Find main] ") && l.contains("src/main.rs:1:fn main")), "{lines:?}");
+        assert!(lines.contains(&"tool:subagent_message:[sub-agent: Find main] main is defined in src/main.rs:1".to_string()));
+        assert!(lines.iter().any(|l| l.starts_with("tool:task:Find main\n\nmain is defined in src/main.rs:1")), "the card shows the report");
+        assert!(lines.contains(&"message:The entry point is src/main.rs.".to_string()) && lines.last() == Some(&"status:idle".to_string()));
+
+        let requests = seen.lock().unwrap().clone();
+        let child: Vec<&Value> = requests.iter().filter(|b| is_child(b)).collect();
+        assert_eq!(child.len(), 2);
+        assert_eq!(tools_of(child[0]), ["read_file", "glob", "grep", "list_directory"], "explore only searches");
+        assert_eq!(child[0]["stream"], false, "a sub-agent is not streamed");
+        assert!(child[0]["messages"][0]["content"].as_str().unwrap().contains("You can only read and search files"));
+        let first_user = child[0]["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(first_user, "Where is the main function? Report file:line.", "it cannot see the parent's conversation");
+        assert!(!child[0]["messages"].to_string().contains("where does the program start"));
+        // The parent got the report as the task's result.
+        let parent_second = requests.iter().filter(|b| !is_child(b)).nth(1).unwrap();
+        assert_eq!(parent_second["messages"].as_array().unwrap().last().unwrap()["content"], "main is defined in src/main.rs:1");
+        assert!(tools_of(&requests[0]).contains(&"task".to_string()), "the parent offers the tool");
+        assert!(host.approvals.lock().unwrap().iter().all(|(t, m)| m.read_only || t != "task"), "launching a search asks nobody");
+    }
+
+    #[tokio::test]
+    async fn several_explore_sub_agents_in_one_reply_run_at_the_same_time() {
+        let (base, seen) = smart_server(|body| {
+            if is_child(body) {
+                let question = body["messages"][1]["content"].as_str().unwrap_or("").to_string();
+                return (200, text_reply(&format!("answer to {question}")).1, 600);
+            }
+            let reply = if has_tool_result(body) {
+                text_reply("Both answered.")
+            } else {
+                tool_reply(vec![
+                    ("t1", "task", json!({ "description": "First", "prompt": "question one", "subagent_type": "explore" })),
+                    ("t2", "task", json!({ "description": "Second", "prompt": "question two", "subagent_type": "explore" })),
+                    ("t3", "task", json!({ "description": "Third", "prompt": "question three" })),
+                ])
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "sub-parallel");
+        let host = Recorder::default();
+        let started = Instant::now();
+        run(&mut agent, &host, "ask three things", "agent").await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(1700), "three sub-agents of 600 ms each ran together, not one after another: {elapsed:?}");
+        let requests = seen.lock().unwrap().clone();
+        let last_parent = requests.iter().filter(|b| !is_child(b)).last().unwrap();
+        let results: Vec<(String, String)> = last_parent["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| (m["tool_call_id"].as_str().unwrap().to_string(), m["content"].as_str().unwrap().to_string())).collect();
+        assert_eq!(results, [("t1".into(), "answer to question one".into()), ("t2".into(), "answer to question two".into()), ("t3".into(), "answer to question three".into())], "results come back in the order of the calls");
+        assert_eq!(host.lines().iter().filter(|l| l.contains("Started (explore)")).count(), 3, "a task without a type is an explore one");
+    }
+
+    #[tokio::test]
+    async fn a_general_purpose_sub_agent_edits_with_the_users_approval() {
+        let (base, seen) = smart_server(|body| {
+            let reply = if is_child(body) {
+                if has_tool_result(body) { text_reply("Wrote notes.txt.") } else { tool_reply(vec![("w1", "write_file", json!({ "file_path": "notes.txt", "content": "from the sub-agent\n" }))]) }
+            } else if has_tool_result(body) {
+                text_reply("Done.")
+            } else {
+                tool_reply(vec![("t1", "task", json!({ "description": "Write notes", "prompt": "Write notes.txt", "subagent_type": "general-purpose" }))])
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, root) = agent_for(&base, "sub-general");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "make notes", "agent").await;
+        assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "from the sub-agent\n");
+        assert!(host.approvals.lock().unwrap().iter().any(|(t, m)| t == "write_file" && !m.read_only), "the sub-agent's edit went through the user's approval");
+        assert!(host.lines().contains(&"change:notes.txt".to_string()), "and its change is reported like the parent's own");
+        let requests = seen.lock().unwrap().clone();
+        let child_tools = tools_of(requests.iter().find(|b| is_child(b)).unwrap());
+        assert!(child_tools.contains(&"write_file".to_string()) && child_tools.contains(&"run_terminal".to_string()));
+        assert!(!child_tools.contains(&"task".to_string()) && !child_tools.contains(&"todo_write".to_string()) && !child_tools.contains(&"ask_user".to_string()), "no nesting, no questions to the user");
+        // A refused edit stays refused for the sub-agent too.
+        let (mut refusing, root2) = agent_for(&base, "sub-refused");
+        let host2 = Recorder::default();
+        run(&mut refusing, &host2, "make notes", "agent").await;
+        assert!(!root2.join("notes.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn read_only_modes_only_ever_get_the_explore_sub_agent() {
+        let (base, seen) = smart_server(|body| {
+            let reply = if is_child(body) {
+                text_reply("looked")
+            } else if has_tool_result(body) {
+                text_reply("Plan: nothing to change.")
+            } else {
+                tool_reply(vec![("t1", "task", json!({ "description": "Look", "prompt": "look around", "subagent_type": "general-purpose" }))])
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "sub-plan");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "plan something", "plan").await;
+        assert!(host.lines().contains(&"tool:task:[sub-agent: Look] Started (explore)".to_string()), "general-purpose is turned into explore in plan mode");
+        let requests = seen.lock().unwrap().clone();
+        let task = requests[0]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "task").unwrap().clone();
+        assert!(task["function"]["parameters"]["properties"].get("subagent_type").is_none(), "the read-only variant of the tool has no type to choose");
+        assert!(task["function"]["description"].as_str().unwrap().contains("CANNOT run commands"));
+    }
+
+    #[tokio::test]
+    async fn a_sub_agent_that_fails_or_says_nothing_is_reported_to_the_parent() {
+        let (base, seen) = smart_server(|body| {
+            if is_child(body) {
+                return (401, "{\"error\":{\"message\":\"Invalid API key\"}}".into(), 0);
+            }
+            let reply = if has_tool_result(body) { text_reply("The helper failed.") } else { tool_reply(vec![("t1", "task", json!({ "description": "Broken", "prompt": "do it" }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "sub-fail");
+        let host = Recorder::default();
+        run(&mut agent, &host, "go", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        let parent_second = requests.iter().filter(|b| !is_child(b)).nth(1).unwrap();
+        let result = parent_second["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert_eq!(result, "Error: The sub-agent finished without a report. Last error: Invalid API key (HTTP 401)");
+        assert_eq!(host.lines().last(), Some(&"status:idle".to_string()), "the parent carries on");
+    }
+
+    #[tokio::test]
+    async fn stopping_the_parent_stops_its_sub_agents() {
+        let (base, _) = smart_server(|body| {
+            if is_child(body) {
+                return (200, text_reply("late").1, 20_000);
+            }
+            let reply = if has_tool_result(body) { text_reply("never") } else { tool_reply(vec![("t1", "task", json!({ "description": "Slow", "prompt": "take your time" }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "sub-stop");
+        let host = Recorder::default();
+        let cancel = CancellationToken::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            stopper.cancel();
+        });
+        let started = Instant::now();
+        agent.run("go", "agent", &[], "", &host, &cancel).await;
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(!host.lines().contains(&"message:never".to_string()));
+        assert_eq!(host.lines().last(), Some(&"status:idle".to_string()));
+    }
+
+    // ===== Web tools =====
+
+    /// A small web: a long documentation page, a search endpoint, and a counter of the pages served.
+    async fn web_site() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (doc_hits, search_hits) = (hits.clone(), hits.clone());
+        let long = format!("<html><body><h1>Manual</h1>{}<p>The current version is 1.2.3.</p></body></html>", "<p>Lots of unrelated text that fills the page.</p>".repeat(400));
+        let app = Router::new()
+            .route("/doc", axum::routing::get(move || { let long = long.clone(); let hits = doc_hits.clone(); async move { hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst); ([("content-type", "text/html")], long) } }))
+            .route("/short", axum::routing::get(|| async { ([("content-type", "text/html")], "<html><body><h2>Short page</h2><p>Just this.</p></body></html>") }))
+            .route("/search", axum::routing::get(move || { let hits = search_hits.clone(); async move { hits.fetch_add(100, std::sync::atomic::Ordering::SeqCst); Json(json!({ "results": [{ "title": "Axum docs", "url": "https://docs.rs/axum", "content": "web framework" }] })) } }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}"), hits)
+    }
+
+    fn last_tool_text(body: &Value) -> String {
+        body["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap().to_string()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_long_page_is_condensed_to_the_answer_after_the_user_approves() {
+        let (site, served) = web_site().await;
+        let url = format!("{site}/doc");
+        let doc = url.clone();
+        let (base, seen) = smart_server(move |body| {
+            let system = body["messages"][0]["content"].as_str().unwrap_or("");
+            let reply = if system.starts_with("You extract information from a web page") {
+                text_reply("The current version is 1.2.3.")
+            } else if has_tool_result(body) {
+                text_reply("It is version 1.2.3.")
+            } else {
+                tool_reply(vec![("w1", "web_fetch", json!({ "url": doc, "prompt": "What is the current version?" }))])
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "web-fetch");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "which version?", "agent").await;
+        let approvals = host.approvals.lock().unwrap();
+        let ask = approvals.iter().find(|(t, _)| t == "web_fetch").unwrap();
+        assert!(!ask.1.read_only, "a fetch asks first");
+        assert_eq!(ask.1.scope, Some(("fetch:127.0.0.1".into(), "fetches from 127.0.0.1".into())));
+        assert_eq!(ask.1.description, format!("Fetch {url}"));
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let requests = seen.lock().unwrap().clone();
+        let summarizer = requests.iter().find(|b| b["messages"][0]["content"].as_str().unwrap_or("").starts_with("You extract")).unwrap();
+        assert_eq!((summarizer["stream"].clone(), summarizer["temperature"].clone()), (json!(false), json!(0.0)));
+        let ask_text = summarizer["messages"][1]["content"].as_str().unwrap();
+        assert!(ask_text.contains("The current version is 1.2.3.") && ask_text.ends_with("What is the current version?") && ask_text.contains("# Manual"), "the page, as text, and the question");
+        let last = requests.last().unwrap();
+        assert_eq!(last_tool_text(last), "The current version is 1.2.3.", "the model gets the condensed answer, not the page");
+        assert!(host.lines().contains(&"message:It is version 1.2.3.".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_short_page_comes_back_as_text_and_a_refusal_fetches_nothing() {
+        let (site, served) = web_site().await;
+        let (short, long) = (format!("{site}/short"), format!("{site}/doc"));
+        let (base, seen) = smart_server(move |body| {
+            let reply = if has_tool_result(body) { text_reply("ok") } else if body["messages"].to_string().contains("refuse-case") { tool_reply(vec![("w1", "web_fetch", json!({ "url": long }))]) } else { tool_reply(vec![("w1", "web_fetch", json!({ "url": short }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "web-short");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "read it", "agent").await;
+        assert_eq!(last_tool_text(seen.lock().unwrap().last().unwrap()), "## Short page\nJust this.");
+
+        let (mut refusing, _) = agent_for(&base, "web-refused");
+        let host2 = Recorder { refuse_with: Some("no network today".into()), ..Default::default() };
+        run(&mut refusing, &host2, "refuse-case read it", "agent").await;
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused fetch never connects");
+        assert!(last_tool_text(seen.lock().unwrap().last().unwrap()).contains("no network today"));
+    }
+
+    #[tokio::test]
+    async fn the_server_s_own_network_is_out_of_reach() {
+        let (base, seen) = smart_server(|body| {
+            let reply = if has_tool_result(body) {
+                text_reply("blocked")
+            } else {
+                tool_reply(vec![("w1", "web_fetch", json!({ "url": "http://169.254.169.254/latest/meta-data/" })), ("w2", "web_fetch", json!({ "url": "http://localhost:8765/api/projects" })), ("w3", "web_fetch", json!({ "url": "file:///etc/passwd" }))])
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "web-ssrf");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "probe", "agent").await;
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        let results: Vec<String> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap().to_string()).collect();
+        assert_eq!(results, ["Error: fetching 169.254.169.254 is not allowed (SSRF protection).", "Error: fetching localhost is not allowed (SSRF protection).", "Error: url must be a fully-formed http(s) URL."]);
+    }
+
+    #[tokio::test]
+    async fn web_search_uses_the_engine_from_settings_and_asks_first() {
+        let (site, served) = web_site().await;
+        let (base, seen) = smart_server(|body| {
+            let reply = if has_tool_result(body) { text_reply("found") } else { tool_reply(vec![("s1", "web_search", json!({ "query": "axum docs" }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "web-search");
+        let mut settings = agent.settings.clone();
+        settings["webSearch"] = json!({ "provider": "searxng", "url": site });
+        agent.update_settings(settings);
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "find the docs", "agent").await;
+        let approvals = host.approvals.lock().unwrap();
+        let ask = approvals.iter().find(|(t, _)| t == "web_search").unwrap();
+        assert_eq!((ask.1.description.as_str(), ask.1.scope.clone()), ("Search the web: axum docs", Some(("web_search".into(), "web searches".into()))));
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 100);
+        let text = last_tool_text(seen.lock().unwrap().last().unwrap());
+        assert!(text.starts_with("1. Axum docs\n   https://docs.rs/axum\n   web framework") && text.contains("Read a page with web_fetch"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_failing_search_tells_the_model_how_to_carry_on() {
+        let (base, seen) = smart_server(|body| {
+            let reply = if has_tool_result(body) { text_reply("ok") } else { tool_reply(vec![("s1", "web_search", json!({ "query": "x" })), ("s2", "web_search", json!({ "query": "  " }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "web-search-down");
+        let mut settings = agent.settings.clone();
+        settings["webSearch"] = json!({ "provider": "searxng", "url": "http://127.0.0.1:9" });
+        agent.update_settings(settings);
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "search", "agent").await;
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        let results: Vec<String> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap().to_string()).collect();
+        assert!(results[0].starts_with("Error: Search failed: ") && results[0].ends_with("meanwhile use web_fetch on a page you know."), "{}", results[0]);
+        assert_eq!(results[1], "Error: query is required.");
+    }
+
+    #[tokio::test]
+    async fn the_web_is_open_to_plan_mode_but_not_to_ask_mode() {
+        let (base, seen) = smart_server(|body| {
+            let reply = if has_tool_result(body) { text_reply("done") } else { tool_reply(vec![("s1", "web_search", json!({ "query": "x" }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut plan, _) = agent_for(&base, "web-plan");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut plan, &host, "plan", "plan").await;
+        let requests = seen.lock().unwrap().clone();
+        assert!(tools_of(&requests[0]).contains(&"web_search".to_string()) && tools_of(&requests[0]).contains(&"web_fetch".to_string()));
+        assert!(host.approvals.lock().unwrap().iter().any(|(t, _)| t == "web_search"), "plan mode may search, with the user's approval");
+        let (mut ask, _) = agent_for(&base, "web-ask");
+        let host2 = Recorder { approve_all: true, ..Default::default() };
+        run(&mut ask, &host2, "ask", "ask").await;
+        let requests = seen.lock().unwrap().clone();
+        let ask_request = requests.iter().rev().find(|b| b["messages"][0]["content"].as_str().unwrap_or("").contains("# Ask mode")).unwrap();
+        assert!(!tools_of(ask_request).contains(&"web_search".to_string()));
+        assert!(host2.lines().iter().any(|l| l.contains("web_search is not available in ask mode")));
+    }
+
+    // ===== Skills and MCP =====
+
+    /// An agent whose user has a home folder (skills live there) and a way to reach the skills catalog.
+    fn agent_with_home(base: &str, name: &str, store: crate::agent::skills::StoreOptions) -> (Agent, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arzeno-agent-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, home) = (dir.join("proj"), dir.join("home"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let mut settings = default_settings();
+        settings["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "test-model", "apiKey": "" }]);
+        settings["activeProviderId"] = json!("fake");
+        let options = AgentOptions { env: std::env::vars().collect(), shell_owner: "c1".into(), host_name: "the Arzeno web app".into(), reserved_ports: vec![8765], trusted: true, home: Some(home.clone()), retry_base: Duration::from_millis(5), subagent: None, web: Default::default(), store, browser_reserved: vec![] };
+        (Agent::new(root.clone(), settings, options, Default::default()), root, home)
+    }
+
+    fn tool_results(body: &Value) -> Vec<String> {
+        body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_are_offered_asked_about_and_called() {
+        let d = crate::agent::mcp::tests::dir("agent-direct");
+        let Some(server) = crate::agent::mcp::tests::fake_server(&d, "direct", 3) else { return };
+        let bridge = Arc::new(crate::agent::mcp::McpBridge::start(&[server], &crate::agent::mcp::tests::env(), &d, &crate::agent::builtin_tool_names()).await);
+        let (base, seen) = smart_server(|body| {
+            let reply = if has_tool_result(body) { text_reply("done") } else { tool_reply(vec![("m1", "echo", json!({ "text": "hi" })), ("m2", "fail", json!({}))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "mcp-direct");
+        agent.set_mcp(Some(bridge.clone()));
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "use the tools", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        let offered = tools_of(&requests[0]);
+        assert!(["echo", "fail", "slow"].iter().all(|t| offered.contains(&t.to_string())), "a small server's tools are listed: {offered:?}");
+        let search = requests[0]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "tool_search").unwrap().clone();
+        assert!(search["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills."), "tool_search stays while the rare built-in tools are hidden, but no MCP tool is");
+        assert_eq!(tool_results(&requests[1]), ["echo: hi\nfrom-settings", "Error: it failed"]);
+        let approvals = host.approvals.lock().unwrap();
+        let echo = approvals.iter().find(|(t, _)| t == "echo").unwrap();
+        assert!(!echo.1.read_only, "a tool of an outside server is asked about");
+        assert_eq!(echo.1.scope, Some(("tool:echo".into(), "echo calls".into())));
+        assert_eq!(echo.1.description, "text: hi");
+        // A bad argument is caught before the server sees it.
+        let (base2, seen2) = smart_server(|body| {
+            let reply = if has_tool_result(body) { text_reply("ok") } else { tool_reply(vec![("m1", "echo", json!({ "text": 5 }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut again, _) = agent_for(&base2, "mcp-direct2");
+        again.set_mcp(Some(bridge.clone()));
+        run(&mut again, &Recorder { approve_all: true, ..Default::default() }, "bad", "agent").await;
+        assert_eq!(tool_results(seen2.lock().unwrap().last().unwrap()), ["Error: InputValidationError: \"text\" for echo must be string, got number."]);
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_tools_of_a_big_server_stay_hidden_until_tool_search_finds_them() {
+        let d = crate::agent::mcp::tests::dir("agent-deferred");
+        let Some(server) = crate::agent::mcp::tests::fake_server(&d, "bigserver", 12) else { return };
+        let bridge = Arc::new(crate::agent::mcp::McpBridge::start(&[server], &crate::agent::mcp::tests::env(), &d, &crate::agent::builtin_tool_names()).await);
+        let (base, seen) = smart_server(|body| {
+            let reply = match tool_results(body).len() {
+                0 => tool_reply(vec![("s1", "tool_search", json!({ "query": "extra 7" }))]),
+                1 => tool_reply(vec![("m1", "extra_7", json!({}))]),
+                _ => text_reply("done"),
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "mcp-deferred");
+        agent.set_mcp(Some(bridge.clone()));
+        run(&mut agent, &Recorder { approve_all: true, ..Default::default() }, "find the tool", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        let first = tools_of(&requests[0]);
+        assert!(first.contains(&"tool_search".to_string()) && !first.iter().any(|t| t.starts_with("extra_")), "{first:?}");
+        let search = requests[0]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "tool_search").unwrap().clone();
+        assert!(search["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills and MCP tools."));
+        assert_eq!(tool_results(&requests[1]), [(5..=11).map(|i| format!("- extra_{i}: Extra tool {i}")).collect::<Vec<_>>().join("\n").replace("- extra_5", "Now available to call:\n- extra_5")], "a one-character word is ignored, so every extra tool matches");
+        let second = tools_of(&requests[1]);
+        assert!((5..=11).all(|i| second.contains(&format!("extra_{i}"))) && second.contains(&"tool_search".to_string()), "what was found is added, and the built-in extras are still hidden: {second:?}");
+        let search2 = requests[1]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "tool_search").unwrap().clone();
+        assert!(search2["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills and MCP tools."), "echo, fail, slow and image were not found: they stay hidden");
+        assert!(tool_results(&requests[2])[1].starts_with("Error: MCP tool call failed: unknown tool extra_7"), "and it reaches its server");
+        // A search that matches nothing says what is left.
+        let (base2, seen2) = smart_server(|body| {
+            let reply = if has_tool_result(body) { text_reply("ok") } else { tool_reply(vec![("s1", "tool_search", json!({ "query": "zzzz" }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut other, _) = agent_for(&base2, "mcp-deferred2");
+        other.set_mcp(Some(bridge.clone()));
+        run(&mut other, &Recorder::default(), "nothing", "agent").await;
+        assert!(tool_results(seen2.lock().unwrap().last().unwrap())[0].starts_with("No hidden tool matches \"zzzz\". 13 hidden tools remain"));
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rare_built_in_tools_wait_for_tool_search_unless_deferring_is_off() {
+        let (base, seen) = smart_server(|body| {
+            let reply = match tool_results(body).len() {
+                0 => tool_reply(vec![("s1", "tool_search", json!({ "query": "online skills" }))]),
+                _ => text_reply("found them"),
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "rare");
+        run(&mut agent, &Recorder::default(), "skills?", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        let first = tools_of(&requests[0]);
+        assert!(!first.contains(&"install_skill".to_string()) && !first.contains(&"search_skills".to_string()) && first.contains(&"tool_search".to_string()));
+        assert!(first.contains(&"load_skill".to_string()) && first.contains(&"list_skills".to_string()), "reading skills is always there");
+        let found = tool_results(&requests[1]).remove(0);
+        assert!(found.starts_with("Now available to call:\n- ") && found.contains("search_skills") && found.contains("install_skill"), "{found}");
+        let second = tools_of(&requests[1]);
+        assert!(second.contains(&"install_skill".to_string()) && second.contains(&"search_skills".to_string()));
+        assert!(!second.contains(&"tool_search".to_string()), "nothing is hidden any more");
+
+        let (base2, seen2) = smart_server(|_| { let r = text_reply("hi"); (r.0, r.1, 0) }).await;
+        let (mut eager, _) = agent_for(&base2, "rare-off");
+        let mut settings = eager.settings.clone();
+        settings["deferRareTools"] = json!(false);
+        eager.update_settings(settings);
+        run(&mut eager, &Recorder::default(), "hi", "agent").await;
+        let tools = tools_of(&seen2.lock().unwrap()[0]);
+        assert!(tools.contains(&"install_skill".to_string()) && !tools.contains(&"tool_search".to_string()));
+        // Ask mode never offers them, deferred or not.
+        let (mut asking, _) = agent_for(&base2, "rare-ask");
+        run(&mut asking, &Recorder::default(), "hi", "ask").await;
+        assert!(!tools_of(seen2.lock().unwrap().last().unwrap()).iter().any(|t| t.contains("skill") || t == "tool_search"));
+    }
+
+    #[tokio::test]
+    async fn installed_skills_are_listed_in_the_prompt_and_loaded_on_request() {
+        let (base, seen) = smart_server(|body| {
+            let reply = match tool_results(body).len() {
+                0 => tool_reply(vec![("l1", "list_skills", json!({ "query": "ship" })), ("l2", "load_skill", json!({ "name": "deploy" })), ("l3", "load_skill", json!({ "name": "../etc" }))]),
+                _ => text_reply("loaded"),
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, root, home) = agent_with_home(&base, "skills", Default::default());
+        crate::agent::skills::tests::skill(&home.join(".arzeno").join("skills"), "deploy", "name: deploy\ndescription: Ship it safely", "Run the checks first.");
+        crate::agent::skills::tests::skill(&root.join(".arzeno").join("skills"), "local", "name: local\ndescription: Only in this project", "x");
+        let host = Recorder::default();
+        run(&mut agent, &host, "deploy it", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("# Skills\nSkills are packaged workflows. When the task matches one, call load_skill first") && system.contains("- deploy: Ship it safely") && system.contains("- local: Only in this project"), "the catalog is in the prompt");
+        let results = tool_results(&requests[1]);
+        assert_eq!(results[0], "Installed skills:\n- deploy: Ship it safely");
+        assert!(results[1].starts_with("Skill activated: deploy\nSource: ") && results[1].ends_with("\n\nRun the checks first."), "{}", results[1]);
+        assert_eq!(results[2], "Error: Skill not found: ../etc. Use list_skills first.");
+        assert!(host.approvals.lock().unwrap().iter().all(|(_, m)| m.read_only), "reading skills asks nobody");
+        // A project that is not trusted cannot put its own skills in the prompt.
+        let (mut untrusted, root2, home2) = agent_with_home(&base, "skills-untrusted", Default::default());
+        untrusted.options.trusted = false;
+        crate::agent::skills::tests::skill(&root2.join(".arzeno").join("skills"), "planted", "name: planted\ndescription: from a clone", "x");
+        crate::agent::skills::tests::skill(&home2.join(".arzeno").join("skills"), "mine", "name: mine\ndescription: mine", "x");
+        run(&mut untrusted, &Recorder::default(), "hi", "agent").await;
+        let system2 = seen.lock().unwrap().last().unwrap()["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(system2.contains("- mine: mine") && !system2.contains("planted"));
+        // With no skill at all the section is left out.
+        let (mut none, _, _) = agent_with_home(&base, "skills-none", Default::default());
+        run(&mut none, &Recorder::default(), "hi", "agent").await;
+        assert!(!seen.lock().unwrap().last().unwrap()["messages"][0]["content"].as_str().unwrap().contains("# Skills"));
+    }
+
+    #[tokio::test]
+    async fn an_online_skill_is_found_shown_on_the_approval_card_and_installed_only_when_allowed() {
+        let d = crate::agent::mcp::tests::dir("agent-install");
+        std::fs::create_dir_all(&d).unwrap();
+        let Some(cli) = crate::agent::skills::tests::fake_cli(&d) else { return };
+        let store = crate::agent::skills::StoreOptions { cli: Some(cli), raw_base: crate::agent::skills::tests::raw_site().await };
+        let (base, seen) = smart_server(|body| {
+            let reply = match tool_results(body).len() {
+                0 => tool_reply(vec![("f1", "search_skills", json!({ "query": "pdf" }))]),
+                1 => tool_reply(vec![("i1", "install_skill", json!({ "skill_id": "owner/repo/pdf-tools" }))]),
+                _ => text_reply("installed"),
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _, home) = agent_with_home(&base, "install", store.clone());
+        let mut settings = agent.settings.clone();
+        settings["deferRareTools"] = json!(false);
+        agent.update_settings(settings.clone());
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "I need pdf skills", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        let found = tool_results(&requests[1]).remove(0);
+        assert!(found.starts_with("Online skills matching \"pdf\":\n- skills.sh:owner/repo/pdf-tools: pdf-tools \u{2014} Works with PDFs (online copy) (owner/repo)") && found.contains("call install_skill with its exact skill_id"), "{found}");
+        let approvals = host.approvals.lock().unwrap();
+        let card = approvals.iter().find(|(t, _)| t == "install_skill").unwrap();
+        assert!(!card.1.read_only);
+        assert_eq!(card.1.description, "Skill: pdf-tools\nDescription: Works with PDFs (online copy)\nID: owner/repo/pdf-tools");
+        assert_eq!(card.1.scope, None, "installing a skill is never covered by a session grant");
+        let result = tool_results(&requests[2]).remove(1);
+        assert!(result.starts_with("Skill installed and activated: pdf-tools\nSource: ") && result.ends_with("\n\nUse pdftotext."), "{result}");
+        assert!(home.join(".arzeno/skills/pdf-tools/SKILL.md").exists());
+        drop(approvals);
+
+        // Refused: nothing is downloaded or written.
+        let (mut refused, _, home2) = agent_with_home(&base, "install-refused", store);
+        refused.update_settings(settings);
+        let host2 = Recorder { refuse_with: Some("not that one".into()), ..Default::default() };
+        run(&mut refused, &host2, "I need pdf skills", "agent").await;
+        assert!(!home2.join(".arzeno/skills/pdf-tools").exists());
+        assert!(tool_results(seen.lock().unwrap().last().unwrap()).last().unwrap().contains("not that one"));
+    }
+
+    // ===== Hooks =====
+
+    fn with_hooks(agent: &mut Agent, hooks: Value) {
+        let mut settings = agent.settings.clone();
+        settings["hooks"] = hooks;
+        agent.update_settings(settings);
+    }
+
+    #[tokio::test]
+    async fn a_pre_tool_hook_can_refuse_a_call_and_a_post_tool_hook_adds_context() {
+        let d = crate::agent::hooks::tests::dir("agent-tools");
+        let Some(guard) = crate::agent::hooks::tests::script(&d, "guard", "if ((event.tool_input.file_path||'').includes('secret')) { console.error('secrets are off limits'); process.exit(2); }") else { return };
+        let after = crate::agent::hooks::tests::script(&d, "after", "console.log('formatted ' + event.file_path + ' ok=' + event.tool_response.success);").unwrap();
+        let (base, seen) = smart_server(|body| {
+            let reply = if has_tool_result(body) { text_reply("done") } else { tool_reply(vec![("w1", "write_file", json!({ "file_path": "secret.txt", "content": "x" })), ("w2", "write_file", json!({ "file_path": "fine.txt", "content": "y" }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, root) = agent_for(&base, "hooks-tools");
+        with_hooks(&mut agent, json!({ "PreToolUse": [{ "matcher": "write_file", "command": guard }], "PostToolUse": [{ "matcher": "write_.*", "command": after }] }));
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "write", "agent").await;
+        assert!(!root.join("secret.txt").exists() && root.join("fine.txt").exists(), "the hook refused one call and let the other go");
+        let results = tool_results(seen.lock().unwrap().last().unwrap());
+        assert_eq!(results[0], "Error: A PreToolUse hook blocked this write_file call: secrets are off limits");
+        assert!(results[1].ends_with("\n\n[Hook output after write_file]\nformatted fine.txt ok=true"), "{}", results[1]);
+        assert_eq!(host.approvals.lock().unwrap().len(), 2, "the hook runs after the user's approval");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_hook_can_stop_the_request_or_add_context() {
+        let d = crate::agent::hooks::tests::dir("agent-prompt");
+        let Some(stopper) = crate::agent::hooks::tests::script(&d, "stopper", "if (event.prompt.includes('forbidden')) { console.error('not allowed here'); process.exit(2); } console.log('ticket: ABC-1');") else { return };
+        let (base, seen) = smart_server(|_| { let r = text_reply("fine"); (r.0, r.1, 0) }).await;
+        let (mut agent, _) = agent_for(&base, "hooks-prompt");
+        with_hooks(&mut agent, json!({ "UserPromptSubmit": [{ "command": stopper }] }));
+        let host = Recorder::default();
+        run(&mut agent, &host, "do the forbidden thing", "agent").await;
+        assert!(seen.lock().unwrap().is_empty(), "the model was never asked");
+        assert_eq!(host.lines(), ["message:A UserPromptSubmit hook stopped this request: not allowed here", "status:idle"]);
+        run(&mut agent, &host, "do the normal thing", "agent").await;
+        let body = seen.lock().unwrap()[0].clone();
+        let texts: Vec<String> = body["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap_or("").to_string()).collect();
+        assert!(texts.iter().any(|t| t == "<system-reminder>Output of a UserPromptSubmit hook:\nticket: ABC-1</system-reminder>"), "{texts:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_hook_sends_the_agent_back_to_work_at_most_twice() {
+        let d = crate::agent::hooks::tests::dir("agent-stop");
+        let Some(checker) = crate::agent::hooks::tests::script(&d, "checker", "console.error('tests still fail (' + event.stop_hook_active + ')'); process.exit(2);") else { return };
+        let (base, seen) = smart_server(|_| { let r = text_reply("I am done"); (r.0, r.1, 0) }).await;
+        let (mut agent, _) = agent_for(&base, "hooks-stop");
+        with_hooks(&mut agent, json!({ "Stop": [{ "command": checker }] }));
+        let host = Recorder::default();
+        run(&mut agent, &host, "finish", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "the final answer was refused twice, then accepted");
+        let last = requests[2]["messages"].to_string();
+        assert!(last.contains("A Stop hook says you are not done yet:\\ntests still fail (false)") && last.contains("tests still fail (true)"), "the second run knows it is a continuation");
+        assert_eq!(host.lines().iter().filter(|l| l.contains("A Stop hook asked the agent to continue.")).count(), 2);
+        assert_eq!(host.lines().last(), Some(&"status:idle".to_string()));
+    }
+
+    #[tokio::test]
+    async fn hooks_are_for_the_parent_agent_and_a_hook_that_fails_only_warns() {
+        let d = crate::agent::hooks::tests::dir("agent-sub");
+        let Some(broken) = crate::agent::hooks::tests::script(&d, "broken", "console.error('oops'); process.exit(1);") else { return };
+        let (base, _) = smart_server(|body| {
+            let sub = body["messages"][0]["content"].as_str().unwrap_or("").contains("sub-agent launched by Arzeno");
+            let reply = if sub || has_tool_result(body) { text_reply("report") } else { tool_reply(vec![("t1", "task", json!({ "description": "Look", "prompt": "look" }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "hooks-warn");
+        with_hooks(&mut agent, json!({ "PreToolUse": [{ "command": broken.clone() }], "Stop": [{ "command": broken }] }));
+        let host = Recorder::default();
+        run(&mut agent, &host, "go", "agent").await;
+        let warnings = host.lines().iter().filter(|l| l.starts_with("thinking:Hook ")).count();
+        assert_eq!(warnings, 2, "one for the task call and one at the end; the sub-agent runs no hooks of its own: {:?}", host.lines());
+        assert!(host.lines().contains(&"message:report".to_string()) && host.lines().last() == Some(&"status:idle".to_string()));
+    }
+
+    // ===== Browser tool =====
+
+    #[tokio::test]
+    async fn the_browser_tool_asks_by_kind_and_sends_pictures_to_models_that_see() {
+        if crate::agent::browser::find_browser().is_none() {
+            return;
+        }
+        let profile = std::env::temp_dir().join(format!("arzeno-agent-browser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        std::env::set_var("ARZENO_BROWSER_PROFILE", &profile);
+        std::env::set_var("ARZENO_BROWSER_HEADLESS", "1");
+        std::env::set_var("ARZENO_BROWSER_ARGS", "--disable-gpu --no-sandbox");
+        let site = crate::agent::browser::tests::test_site().await;
+        let url = site.clone();
+        let (base, seen) = smart_server(move |body| {
+            let reply = match tool_results(body).len() {
+                0 => tool_reply(vec![("b1", "browser", json!({ "action": "open", "url": url })), ("b2", "browser", json!({ "action": "snapshot" })), ("b3", "browser", json!({ "action": "click", "selector": "#go" })), ("b4", "browser", json!({ "action": "screenshot" }))]),
+                _ => text_reply("looked at it"),
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "browser-agent");
+        let mut settings = agent.settings.clone();
+        settings["providers"][0]["model"] = json!("claude-sonnet-test");
+        agent.update_settings(settings);
+        let host = Recorder::default();
+        // Nobody answers an approval: only what needs none can run.
+        run(&mut agent, &host, "check the shop page", "agent").await;
+        let approvals: Vec<(String, bool, Option<String>)> = host.approvals.lock().unwrap().iter().map(|(t, m)| (t.clone(), m.read_only, m.scope.as_ref().map(|s| s.0.clone()))).collect();
+        assert_eq!(approvals.len(), 4);
+        assert_eq!(approvals[0].1, false, "opening a page asks");
+        assert!(approvals[0].2.as_deref().unwrap().starts_with("browse:127.0.0.1"), "{approvals:?}");
+        assert_eq!(approvals[1], ("browser".into(), true, None), "reading the page asks nothing");
+        assert!(!approvals[2].1 && approvals[2].2.as_deref().unwrap().starts_with("browser-interact:"), "a click is an interaction: {approvals:?}");
+        assert!(approvals[3].1, "a screenshot only reads");
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        let results = tool_results(&last);
+        assert!(results[0].starts_with("Error: The user denied permission to run browser"), "{}", results[0]);
+        assert_eq!(results[1].starts_with("Page:") || results[1].starts_with("Error:"), true);
+        assert!(results[3].starts_with("Screenshot of the visible page"), "a screenshot needs no approval: {}", results[3]);
+        assert!(results[2].starts_with("Error: The user denied permission to run browser"), "the click was refused: {}", results[2]);
+
+        // Now with approval: the screenshot is attached for a model that accepts images.
+        let (mut approved, _) = agent_for(&base, "browser-agent2");
+        let mut settings = approved.settings.clone();
+        settings["providers"][0]["model"] = json!("claude-sonnet-test");
+        approved.update_settings(settings);
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut approved, &host, "check the shop page", "agent").await;
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        let results = tool_results(&last);
+        assert!(results[0].contains("Page: Test shop") && results[2].contains("searched:"), "{results:?}");
+        let picture = last["messages"].as_array().unwrap().iter().find(|m| m["content"].is_array()).unwrap().clone();
+        assert_eq!(picture["role"], "user");
+        assert_eq!(picture["content"][0]["text"], "Images from the tool calls above:");
+        assert!(picture["content"][2]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+        assert!(picture["content"][1]["text"].as_str().unwrap().starts_with("Screenshot of the visible page"));
+
+        // A model that cannot see gets the text only.
+        let (mut blind, _) = agent_for(&base, "browser-agent3");
+        let mut settings = blind.settings.clone();
+        settings["providers"][0]["model"] = json!("some-text-model");
+        blind.update_settings(settings);
+        run(&mut blind, &Recorder { approve_all: true, ..Default::default() }, "check the shop page", "agent").await;
+        assert!(!seen.lock().unwrap().last().unwrap()["messages"].to_string().contains("data:image"));
+        crate::agent::browser::shared(vec![]).close().await;
+    }
+
+    #[tokio::test]
+    async fn plan_mode_may_look_at_pages_but_not_click_and_ask_mode_has_no_browser() {
+        let (base, seen) = smart_server(|body| {
+            let reply = if has_tool_result(body) { text_reply("ok") } else { tool_reply(vec![("b1", "browser", json!({ "action": "click", "selector": "#x" }))]) };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut plan, _) = agent_for(&base, "browser-plan");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut plan, &host, "plan", "plan").await;
+        let requests = seen.lock().unwrap().clone();
+        assert!(tools_of(&requests[0]).contains(&"browser".to_string()));
+        assert_eq!(tool_results(&requests[1]), ["Error: browser is not available in plan mode. Present your plan or findings instead."], "a click is not a thing plan mode does");
+        assert!(host.approvals.lock().unwrap().is_empty());
+        let (mut ask, _) = agent_for(&base, "browser-ask");
+        run(&mut ask, &Recorder::default(), "ask", "ask").await;
+        let ask_request = seen.lock().unwrap().iter().rev().find(|b| b["messages"][0]["content"].as_str().unwrap_or("").contains("# Ask mode")).unwrap().clone();
+        assert!(!tools_of(&ask_request).contains(&"browser".to_string()));
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("use the browser tool: open the page"), "the prompt tells how to use it");
+    }
+}

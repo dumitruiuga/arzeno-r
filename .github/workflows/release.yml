@@ -1,0 +1,144 @@
+# Release: runs on a version tag (v0.1.0). Publishes the server binaries (the VS Code extension is left out for now)
+# and the Docker image (ghcr.io). The release stays a draft until you publish it by hand.
+# Needs no secrets: the image goes to ghcr.io with the workflow's own token.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check the tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "The tag $GITHUB_REF_NAME does not match the Cargo.toml version $VERSION." >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Tests (Linux)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends chromium ripgrep
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+        env:
+          ARZENO_BROWSER: /usr/bin/chromium
+          ARZENO_BROWSER_ARGS: --no-sandbox --disable-gpu --disable-dev-shm-usage
+
+  create-release:
+    name: Create the draft release
+    needs: [check, test]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Create the draft (once; a re-run keeps the existing one)
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists."
+            exit 0
+          fi
+          PRERELEASE=""
+          case "$VERSION" in 0.*|*-*) PRERELEASE="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --title "Arzeno (Rust) $VERSION" --generate-notes $PRERELEASE
+
+  server:
+    name: Server binary (${{ matrix.name }})
+    needs: [check, test, create-release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Linux x64
+            asset: arzeno-linux-x64.tar.gz
+          - os: windows-latest
+            name: Windows x64
+            asset: arzeno-windows-x64.zip
+          - os: macos-latest
+            name: macOS arm64
+            asset: arzeno-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Pack the binary with the web UI and the licences
+        shell: bash
+        run: |
+          mkdir -p pack/arzeno
+          cp target/release/arzeno* pack/arzeno/ 2>/dev/null || true
+          rm -f pack/arzeno/*.d pack/arzeno/*.pdb
+          cp -r web pack/arzeno/web
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md pack/arzeno/
+          cd pack
+          case "${{ matrix.asset }}" in
+            *.zip) 7z a "../${{ matrix.asset }}" arzeno >/dev/null ;;
+            *) tar -czf "../${{ matrix.asset }}" arzeno ;;
+          esac
+      - name: Upload to the draft release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --clobber
+
+  image:
+    name: Docker image (ghcr.io)
+    needs: [check, test]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

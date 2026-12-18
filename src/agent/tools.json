@@ -1,0 +1,787 @@
+{
+ "tools": [
+  {
+   "name": "read_file",
+   "description": "Reads a file from the workspace. Returns lines in `cat -n` format (line number, tab, content), starting at 1.\n- file_path may be workspace-relative or absolute (inside the workspace).\n- By default reads up to 2000 lines from the start. For large files pass offset (1-based start line) and limit (number of lines).\n- Lines longer than 2000 characters are truncated.\n- You must read a file with this tool before editing or overwriting it; edits fail if the file changed on disk since your last read.\n- Call it for several files in the same response when you need them; independent reads run in parallel.\n- Reading a directory is an error: use list_directory or glob instead.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string",
+      "description": "Path of the file to read."
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1-based line to start reading from. Only provide for large files."
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Number of lines to read. Only provide for large files."
+     }
+    },
+    "required": [
+     "file_path"
+    ]
+   }
+  },
+  {
+   "name": "write_file",
+   "description": "Writes a file, creating parent folders as needed and overwriting any existing file.\n- If the file already exists you must read_file it first, or the write fails.\n- Prefer edit_file for changes to existing files; use write_file for new files or complete rewrites.\n- With append: true the content is added to the end of the file instead (the file is created if missing): use it to write a large file in several calls, one part per call. Content written to a file you are writing in parts that does not start like the file is taken as its next part and added to the end too; content that starts like a whole file (its imports, <!DOCTYPE html>…) replaces it.\n- Never create documentation or README files unless the user asked for them.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string",
+      "description": "Path of the file to write."
+     },
+     "append": {
+      "type": "boolean",
+      "description": "Add content to the end of the file instead of replacing it. Default false."
+     },
+     "content": {
+      "type": "string",
+      "description": "Full file content, or with append: true the part to add at the end."
+     }
+    },
+    "required": [
+     "file_path",
+     "content"
+    ]
+   }
+  },
+  {
+   "name": "edit_file",
+   "description": "Performs an exact string replacement in a file.\n- You must read_file the file in this conversation before editing it.\n- old_string must match the file exactly, including indentation. Do not include the line-number prefix from read_file output (everything up to and including the tab).\n- The edit fails if old_string occurs more than once; add surrounding context to make it unique, or set replace_all to change every occurrence (useful for renames).\n- new_string must differ from old_string. Preserve the file's existing style.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string",
+      "description": "Path of the file to modify."
+     },
+     "old_string": {
+      "type": "string",
+      "description": "Exact text to replace."
+     },
+     "new_string": {
+      "type": "string",
+      "description": "Replacement text."
+     },
+     "replace_all": {
+      "type": "boolean",
+      "default": false,
+      "description": "Replace every occurrence of old_string."
+     }
+    },
+    "required": [
+     "file_path",
+     "old_string",
+     "new_string"
+    ]
+   }
+  },
+  {
+   "name": "multi_replace_string_in_file",
+   "description": "Applies several exact replacements to one file atomically, in order. Each edit follows the edit_file rules (exact match, unique unless replace_all).\nIf any edit fails, nothing is written. Prefer it over several edit_file calls on the same file. Read the file first.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string",
+      "description": "Path of the file to modify."
+     },
+     "edits": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+       "type": "object",
+       "properties": {
+        "old_string": {
+         "type": "string"
+        },
+        "new_string": {
+         "type": "string"
+        },
+        "replace_all": {
+         "type": "boolean",
+         "default": false
+        }
+       },
+       "required": [
+        "old_string",
+        "new_string"
+       ]
+      }
+     }
+    },
+    "required": [
+     "file_path",
+     "edits"
+    ]
+   }
+  },
+  {
+   "name": "glob",
+   "description": "Fast file-pattern matching across the workspace. Supports patterns such as \"**/*.ts\" or \"src/**/*.{ts,tsx}\".\nReturns matching paths sorted by modification time (newest first). Use it to find files by name.\nDependency and build folders (node_modules, dist, out, .git, ...) are skipped unless the pattern names them.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "pattern": {
+      "type": "string",
+      "description": "Glob pattern to match."
+     },
+     "path": {
+      "type": "string",
+      "description": "Folder to search in. Defaults to the workspace root. Omit it rather than passing \"undefined\"."
+     }
+    },
+    "required": [
+     "pattern"
+    ]
+   }
+  },
+  {
+   "name": "grep",
+   "description": "Content search across the workspace with full regular-expression syntax (JavaScript flavour).\n- Use it instead of running grep/rg/Select-String through run_terminal.\n- Filter files with glob (e.g. \"*.ts\", \"src/**/*.tsx\") or type (e.g. \"ts\", \"py\", \"cs\").\n- output_mode: \"files_with_matches\" (default, paths only), \"content\" (matching lines, supports context lines and -n), \"count\".\n- Escape literal braces and parentheses in patterns. Use multiline: true for patterns that span lines.\n- head_limit and offset page through large result sets.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "pattern": {
+      "type": "string",
+      "description": "Regular expression to search for."
+     },
+     "path": {
+      "type": "string",
+      "description": "File or folder to search. Defaults to the workspace root."
+     },
+     "glob": {
+      "type": "string",
+      "description": "Glob filter for file paths."
+     },
+     "type": {
+      "type": "string",
+      "description": "File type/extension filter, e.g. \"ts\", \"js\", \"py\", \"rust\", \"cs\"."
+     },
+     "output_mode": {
+      "type": "string",
+      "enum": [
+       "content",
+       "files_with_matches",
+       "count"
+      ]
+     },
+     "case_insensitive": {
+      "type": "boolean",
+      "description": "Case-insensitive search (like rg -i)."
+     },
+     "line_numbers": {
+      "type": "boolean",
+      "description": "Show line numbers in content mode (like rg -n). Defaults to true."
+     },
+     "context_after": {
+      "type": "integer",
+      "description": "Lines of context after each match, content mode (like rg -A)."
+     },
+     "context_before": {
+      "type": "integer",
+      "description": "Lines of context before each match, content mode (like rg -B)."
+     },
+     "context": {
+      "type": "integer",
+      "description": "Lines of context before and after each match, content mode (like rg -C)."
+     },
+     "multiline": {
+      "type": "boolean",
+      "description": "Let . match newlines and patterns span lines."
+     },
+     "head_limit": {
+      "type": "integer",
+      "description": "Return only the first N results. Defaults to 250."
+     },
+     "offset": {
+      "type": "integer",
+      "description": "Skip the first N results."
+     }
+    },
+    "required": [
+     "pattern"
+    ]
+   }
+  },
+  {
+   "name": "list_directory",
+   "description": "Lists the entries of one folder (folders end with \"/\"). Prefer glob and grep when you know what you are looking for.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Folder path. Defaults to the workspace root."
+     }
+    }
+   }
+  },
+  {
+   "name": "run_terminal",
+   "description": "Executes a command in a real shell (PowerShell on Windows, bash elsewhere) with the workspace as the default working directory, and returns combined stdout/stderr plus the exit code.\n- Pipes, &&, ;, redirection and environment variables work. Each call starts a fresh shell: pass cwd instead of relying on a previous cd.\n- Quote paths that contain spaces. Always give a short description (5-10 words) of what the command does.\n- Do NOT use it for things dedicated tools do better: read_file instead of cat/Get-Content, glob instead of find/ls -R, grep instead of grep/rg/Select-String, edit_file/write_file instead of sed/echo redirection.\n- timeout_ms defaults to 120000 (max 600000). For servers or watchers set run_in_background: true and poll with shell_output.\n- Output over 30000 characters is truncated in the middle.\n- Read-only commands (git status/diff/log, ls, version checks) run without approval; everything else asks the user first. Catastrophic commands are always refused.\n- Git safety: never update git config, never push --force to main/master, never skip hooks (--no-verify), never commit or push unless the user asked you to. Do not use interactive flags (git rebase -i, git add -i).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "command": {
+      "type": "string",
+      "description": "The command to run."
+     },
+     "description": {
+      "type": "string",
+      "description": "Short description of what the command does."
+     },
+     "cwd": {
+      "type": "string",
+      "description": "Working directory, relative to the workspace root. Defaults to \".\"."
+     },
+     "timeout_ms": {
+      "type": "integer",
+      "description": "Timeout in milliseconds (default 120000, max 600000)."
+     },
+     "run_in_background": {
+      "type": "boolean",
+      "description": "Start the command in the background and return a shell id immediately."
+     }
+    },
+    "required": [
+     "command"
+    ]
+   }
+  },
+  {
+   "name": "shell_output",
+   "description": "Returns new output (since the last call) and status of a background command started with run_terminal run_in_background. Optional filter keeps only lines matching a regex.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "shell_id": {
+      "type": "string"
+     },
+     "filter": {
+      "type": "string",
+      "description": "Regex; only matching lines are returned."
+     }
+    },
+    "required": [
+     "shell_id"
+    ]
+   }
+  },
+  {
+   "name": "kill_shell",
+   "description": "Stops a background command started with run_terminal run_in_background.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "shell_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "shell_id"
+    ]
+   }
+  },
+  {
+   "name": "todo_write",
+   "description": "Creates and updates a structured task list for the current session, shown to the user as progress.\nUse it for work with 3 or more distinct steps, when the user gives several tasks, or after new instructions. Skip it for single trivial tasks and pure questions.\nRules: send the complete list every time; exactly one task is in_progress while you work; mark a task completed immediately when it is fully done (never when tests fail or work is partial); add follow-up tasks you discover; remove tasks that are no longer relevant.\nEach task has content (imperative, e.g. \"Run tests\"), activeForm (present continuous, e.g. \"Running tests\") and status.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "todos": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "string"
+        },
+        "activeForm": {
+         "type": "string"
+        },
+        "status": {
+         "type": "string",
+         "enum": [
+          "pending",
+          "in_progress",
+          "completed"
+         ]
+        }
+       },
+       "required": [
+        "content",
+        "status"
+       ]
+      }
+     }
+    },
+    "required": [
+     "todos"
+    ]
+   }
+  },
+  {
+   "name": "ask_user",
+   "description": "Asks the user a multiple-choice question and waits for the answer. Use it only when you are blocked on a decision that is genuinely the user's to make and cannot be resolved from the request, the code, or sensible defaults.\nGive 2-4 concise options; the user can always type a different answer. Put the recommended option first and add \"(Recommended)\" to its label.\nDo not use it to ask permission for tool calls (the extension already asks) or to ask \"should I proceed?\".",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "question": {
+      "type": "string",
+      "description": "The complete question, ending with a question mark."
+     },
+     "options": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 4,
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": "string"
+        },
+        "description": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "label"
+       ]
+      }
+     },
+     "multi_select": {
+      "type": "boolean",
+      "default": false
+     }
+    },
+    "required": [
+     "question",
+     "options"
+    ]
+   }
+  },
+  {
+   "name": "web_fetch",
+   "description": "Fetches a URL (http/https), converts HTML to readable text, and returns it. When prompt is given and the page is long, the page is condensed to what the prompt asks for.\nOnly fetch URLs the user gave you or that appear in files/tool results; never guess URLs. Requires user approval.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "url": {
+      "type": "string",
+      "description": "Fully-formed http(s) URL."
+     },
+     "prompt": {
+      "type": "string",
+      "description": "What information to extract from the page."
+     }
+    },
+    "required": [
+     "url"
+    ]
+   }
+  },
+  {
+   "name": "task",
+   "description": "Launches a sub-agent with its own fresh context to handle an independent, multi-step job, and returns its final report.\nsubagent_type \"explore\": read-only search agent (read_file, glob, grep, list_directory) for broad codebase questions - you only get the conclusion, not the file dumps. Say how thorough it should be.\nsubagent_type \"general-purpose\": can also edit files and run commands; use it for self-contained chunks of work.\nThe sub-agent cannot see this conversation: write a complete, self-contained prompt and state exactly what it must return. Its result is not shown to the user; summarize what matters.\nExplore sub-agents run concurrently: when you have several independent questions, launch them all in the same response (one task call each) instead of one after another.\nDo not use it for a single file read or a lookup you can do directly with grep/glob.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "description": {
+      "type": "string",
+      "description": "Short (3-5 word) description of the task."
+     },
+     "prompt": {
+      "type": "string",
+      "description": "The complete task for the sub-agent."
+     },
+     "subagent_type": {
+      "type": "string",
+      "enum": [
+       "explore",
+       "general-purpose"
+      ]
+     }
+    },
+    "required": [
+     "description",
+     "prompt"
+    ]
+   }
+  },
+  {
+   "name": "delete_file",
+   "description": "Deletes one file from the workspace. Always requires user approval. The deletion can be undone from the chat. Never delete tests or user files the user did not ask you to remove.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "file_path": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "file_path"
+    ]
+   }
+  },
+  {
+   "name": "list_skills",
+   "description": "Lists installed skills (SKILL.md workflows in .github/skills, .arzeno/skills, ~/.arzeno/skills).",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "name": "load_skill",
+   "description": "Loads a skill's full instructions. When the task matches a listed skill, load it first and follow it instead of your default approach.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ]
+   }
+  },
+  {
+   "name": "search_skills",
+   "description": "Searches the online skills.sh catalog (read-only). Use install_skill with the exact id to install one; the user is asked to approve.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "query"
+    ]
+   }
+  },
+  {
+   "name": "install_skill",
+   "description": "Installs a skills.sh skill after user approval and returns its instructions. skill_id must be copied exactly from a search_skills result, including the \"skills.sh:\" prefix; never invent ids.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "skill_id": {
+      "type": "string",
+      "description": "Exact id from search_skills, e.g. skills.sh:owner/repo/skill"
+     }
+    },
+    "required": [
+     "skill_id"
+    ]
+   }
+  },
+  {
+   "name": "web_search",
+   "description": "Searches the web and returns titles, URLs and snippets. Use it to find documentation, error messages, library versions or anything that is not in the project; then read the best result with web_fetch.\nWrite a specific query (a few keywords, versions and error text), not a sentence. Requires user approval.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "query": {
+      "type": "string",
+      "description": "The search query."
+     }
+    },
+    "required": [
+     "query"
+    ]
+   }
+  },
+  {
+   "name": "browser",
+   "description": "Controls a real browser window (Chrome/Edge) with tabs that the user can see. Use it to test web apps (including the local dev server) like a user would, find bugs, read docs and scrape pages.\nWorkflow: open a URL, then snapshot (outline with [N] refs) or find (search elements); act with ref=N. If you can see images, screenshot with marks=true shows the [N] refs on the elements, and click_at/hover/drag/scroll_at take x,y in that screenshot's pixels; zoom looks at a region closely.\nBugs: after each step check console (level error) and network (failed_only); try mobile and tablet with viewport; report what you did, what you expected and what happened.\nActions: open, tabs, switch_tab, close_tab, back, forward, reload, viewport, snapshot, text, find, screenshot, zoom, click, click_at, hover, drag, type, press, select, scroll, scroll_at, wait, console, network, response_body, evaluate, batch.\nbatch: steps = [{action, ...}, ...] runs several actions in one call and stops at the first error; use it for sequences like fill a form and submit.\nDialogs (alert/confirm/prompt) are accepted automatically and appear in console. Opening pages and interacting with them requires user approval. Never type passwords or payment details; ask the user to do that in the window.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "action": {
+      "type": "string",
+      "enum": [
+       "tabs",
+       "snapshot",
+       "text",
+       "find",
+       "screenshot",
+       "zoom",
+       "console",
+       "network",
+       "response_body",
+       "wait",
+       "scroll",
+       "scroll_at",
+       "hover",
+       "open",
+       "switch_tab",
+       "close_tab",
+       "back",
+       "forward",
+       "reload",
+       "viewport",
+       "click",
+       "click_at",
+       "drag",
+       "type",
+       "press",
+       "select",
+       "evaluate",
+       "batch"
+      ]
+     },
+     "url": {
+      "type": "string",
+      "description": "open: the URL (http, https, file, or host:port for local servers)."
+     },
+     "new_tab": {
+      "type": "boolean",
+      "description": "open: open in a new tab instead of the current one."
+     },
+     "tab": {
+      "type": "integer",
+      "description": "switch_tab/close_tab: tab number from the tabs action."
+     },
+     "ref": {
+      "type": "integer",
+      "description": "Element number [N] from the last snapshot, find or marked screenshot."
+     },
+     "selector": {
+      "type": "string",
+      "description": "CSS selector, when there is no ref."
+     },
+     "text": {
+      "type": "string",
+      "description": "type: text to type. click/wait: visible text of the element or page text to find."
+     },
+     "query": {
+      "type": "string",
+      "description": "find: what you are looking for, e.g. \"login button\" or \"search field\"."
+     },
+     "x": {
+      "type": "number",
+      "description": "click_at/hover/scroll_at/drag: x in pixels of the last screenshot."
+     },
+     "y": {
+      "type": "number",
+      "description": "click_at/hover/scroll_at/drag: y in pixels of the last screenshot."
+     },
+     "to_x": {
+      "type": "number",
+      "description": "drag: end x."
+     },
+     "to_y": {
+      "type": "number",
+      "description": "drag: end y."
+     },
+     "region": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      },
+      "description": "zoom: [x0, y0, x1, y1] of the last screenshot to look at closely."
+     },
+     "clear": {
+      "type": "boolean",
+      "description": "type: empty the field first."
+     },
+     "submit": {
+      "type": "boolean",
+      "description": "type: press Enter after typing."
+     },
+     "double": {
+      "type": "boolean",
+      "description": "click/click_at: double-click."
+     },
+     "right": {
+      "type": "boolean",
+      "description": "click/click_at: right-click."
+     },
+     "key": {
+      "type": "string",
+      "description": "press: key or combination, e.g. Enter, Escape, Tab, ArrowDown, ctrl+a, shift+Tab."
+     },
+     "option": {
+      "type": "string",
+      "description": "select: option value or visible text."
+     },
+     "direction": {
+      "type": "string",
+      "enum": [
+       "up",
+       "down",
+       "left",
+       "right"
+      ]
+     },
+     "amount": {
+      "type": "integer",
+      "description": "scroll/scroll_at: pixels (default: most of a screen)."
+     },
+     "full_page": {
+      "type": "boolean",
+      "description": "screenshot: the whole page instead of the visible part."
+     },
+     "marks": {
+      "type": "boolean",
+      "description": "screenshot: draw the [N] ref of every visible interactive element on the image."
+     },
+     "preset": {
+      "type": "string",
+      "enum": [
+       "mobile",
+       "tablet",
+       "desktop"
+      ],
+      "description": "viewport: device to emulate (desktop = window size)."
+     },
+     "width": {
+      "type": "integer",
+      "description": "viewport: custom width in CSS pixels."
+     },
+     "height": {
+      "type": "integer",
+      "description": "viewport: custom height in CSS pixels."
+     },
+     "level": {
+      "type": "string",
+      "enum": [
+       "error",
+       "warn",
+       "all"
+      ]
+     },
+     "pattern": {
+      "type": "string",
+      "description": "console: only messages containing this text."
+     },
+     "failed_only": {
+      "type": "boolean",
+      "description": "network: only failed or 4xx/5xx requests."
+     },
+     "filter": {
+      "type": "string",
+      "description": "network: only URLs containing this text."
+     },
+     "request_id": {
+      "type": "string",
+      "description": "response_body: id from the network action."
+     },
+     "script": {
+      "type": "string",
+      "description": "evaluate: JavaScript run in the page like in the DevTools console; the JSON value of its last expression is returned, so to see several values end with an object, e.g. ({ wave: game.wave, lives: game.lives })."
+     },
+     "ms": {
+      "type": "integer",
+      "description": "wait: milliseconds (or the timeout when waiting for text/selector)."
+     },
+     "screenshot": {
+      "type": "boolean",
+      "description": "Any action: attach a screenshot of the page after it (models that accept images)."
+     },
+     "steps": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      },
+      "description": "batch: the actions to run in order, each an object with action and the same fields as a single call."
+     }
+    },
+    "required": [
+     "action"
+    ]
+   }
+  }
+ ],
+ "readOnlyTask": {
+  "name": "task",
+  "description": "Launches a read-only explore sub-agent (read_file, glob, grep, list_directory) with its own fresh context for broad codebase questions, and returns its final report.\nIt CANNOT run commands, builds, installs or version checks, and cannot change anything: in this mode nobody can. Do not use it for that; state in your plan which commands will be run once the user switches to Agent mode.\nThe sub-agent cannot see this conversation: write a complete, self-contained prompt and state exactly what it must return.\nDo not use it for a single file read or a lookup you can do directly with grep/glob.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "description": {
+     "type": "string",
+     "description": "Short (3-5 word) description of the task."
+    },
+    "prompt": {
+     "type": "string",
+     "description": "The complete task for the sub-agent."
+    }
+   },
+   "required": [
+    "description",
+    "prompt"
+   ]
+  }
+ },
+ "exitPlanMode": {
+  "name": "exit_plan_mode",
+  "description": "Use this tool when you are in plan mode and have finished planning an implementation: it shows your plan to the user and asks them to approve it.\n- If the user approves, plan mode ends immediately and you continue in the same turn with all tools (edit files, run commands) to implement the plan.\n- If the user rejects it, you get their feedback: revise the plan and call this tool again, or stop if they ask you to.\n- Only use it for tasks that require writing code. For research or questions (\"explain X\", \"where is Y\"), just answer; do not call this tool.\n- Investigate first: the plan must name the concrete files, the change in each, the order, and how the result will be verified.\n- Do not ask \"is this plan okay?\" with ask_user; this tool is how a plan is approved.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "plan": {
+     "type": "string",
+     "description": "The implementation plan, in concise Markdown (headings, numbered steps, file paths)."
+    }
+   },
+   "required": [
+    "plan"
+   ]
+  }
+ },
+ "toolSearch": {
+  "name": "tool_search",
+  "description": "Find additional tools that are not listed yet (built-in extras and MCP servers) by keyword. Returns their names and descriptions and makes the matches available to call from your next step. Use it when the task needs an integration that none of the listed tools covers.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "Keywords describing what you need, e.g. \"github issues\" or \"database query\"."
+    }
+   },
+   "required": [
+    "query"
+   ]
+  }
+ },
+ "readOnly": [
+  "read_file",
+  "glob",
+  "grep",
+  "list_directory",
+  "shell_output",
+  "todo_write",
+  "list_skills",
+  "load_skill",
+  "search_skills",
+  "ask_user",
+  "task",
+  "exit_plan_mode",
+  "tool_search"
+ ],
+ "exploreTools": [
+  "read_file",
+  "glob",
+  "grep",
+  "list_directory"
+ ],
+ "rare": [
+  "install_skill",
+  "search_skills"
+ ]
+}

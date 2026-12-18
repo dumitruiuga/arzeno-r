@@ -1,0 +1,104 @@
+ARZENO
+FREE PERSONAL USE LICENSE
+
+Copyright (c) 2026 Iuga Dumitru
+
+1. Grant of License
+
+Subject to the terms of this License, Iuga Dumitru grants you a limited,
+personal, revocable, non-exclusive, non-transferable, royalty-free license to
+install and run the Arzeno software on devices you own or control, solely for
+your own personal use.
+
+2. Personal Use
+
+"Personal use" means use by an individual for that individual's own private
+purposes. It does not include any use:
+
+a. for or on behalf of a company, organization, institution, employer, client,
+	or any other party;
+b. in connection with work, employment, or any professional, business, or
+	freelance activity, paid or unpaid;
+c. that generates revenue or gives a commercial or competitive advantage.
+
+Any use that is not personal use requires a separate written license from
+Iuga Dumitru.
+
+3. Restrictions
+
+You may not:
+
+a. copy, reproduce, distribute, publish, upload, share, mirror, or make available
+	the Software, its source code, its binaries, or any part of them, to anyone,
+	by any means, including by forking, cloning, or re-hosting them in any public
+	or private repository, website, file-sharing service, or app store, except for
+	a temporary technical copy required to install and run the Software for your
+	personal use under Section 1;
+b. modify, adapt, translate, or create derivative works based on the Software;
+c. sell, rent, lease, lend, sublicense, transfer, or provide the Software, or
+	access to it, as a hosted or managed service, or include it in any other
+	product;
+d. use the Software or its source code for any commercial, professional,
+	organizational, or revenue-generating purpose;
+e. reverse engineer, decompile, disassemble, or otherwise attempt to obtain the
+	source code, except where such restriction is prohibited by applicable law;
+f. remove or alter copyright, trademark, or proprietary notices;
+g. use the Software to create a competing product or service;
+h. use the Software or its source code as training, fine-tuning, evaluation, or
+	benchmark data for any machine-learning model.
+
+4. Ownership
+
+The Software, source code, documentation, design, trademarks, and all related
+intellectual property rights remain the exclusive property of Iuga Dumitru and of any licensors.
+
+This License does not transfer ownership of the Software or any intellectual
+property rights.
+
+5. Third-Party Components
+
+The Software may include third-party components distributed under their own
+licenses. Those components remain subject to their respective license terms.
+
+6. Updates and Availability
+
+Iuga Dumitru may modify, update, suspend, or discontinue the Software
+or any of its features at any time.
+
+7. Termination
+
+This License terminates automatically if you violate any of its terms.
+
+Upon termination, you must immediately stop using the Software, uninstall it and
+delete all copies under your control.
+
+8. Disclaimer of Warranties
+
+THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTIES OF ANY
+KIND.
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, IUGA DUMITRU DISCLAIMS ALL
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, SECURITY, ACCURACY, RELIABILITY,
+AND UNINTERRUPTED OR ERROR-FREE OPERATION.
+
+9. Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, IUGA DUMITRU SHALL NOT BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR EXEMPLARY
+DAMAGES, INCLUDING LOSS OF DATA, REVENUE, PROFITS, BUSINESS OPPORTUNITIES, OR
+BUSINESS INTERRUPTION, ARISING FROM OR RELATED TO THE USE OF OR INABILITY TO USE
+THE SOFTWARE.
+
+10. Applicable Law
+
+Nothing in this License limits rights that cannot legally be excluded or
+restricted under applicable law.
+
+This License shall be governed by the laws of Romania, without regard to
+conflict-of-law principles.
+
+11. Acceptance
+
+By installing, accessing, or using the Software, you agree to be bound by this
+License. If you do not agree to these terms, do not install or use the Software.
