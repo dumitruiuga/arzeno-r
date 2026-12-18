@@ -21,6 +21,7 @@ if [ "$(id -u)" = "0" ]; then
   # The agent's home (browser profile, caches, scratch files) belongs to the agent's user; it is small.
   chown -R "$PUID:$PGID" "$AGENT_HOME"
   # No browser runs yet: a profile lock left by the previous container (another host name) would stop Chromium.
+  mkdir -p "$AGENT_HOME/browser-profile" "$AGENT_HOME/tmp" && chown "$PUID:$PGID" "$AGENT_HOME/browser-profile" "$AGENT_HOME/tmp"
   rm -f "$AGENT_HOME"/browser-profile/SingletonLock "$AGENT_HOME"/browser-profile/SingletonSocket "$AGENT_HOME"/browser-profile/SingletonCookie
   # A new, empty projects volume is created by Docker as root: hand over the top folder only (never -R on projects).
   if [ "$(stat -c %u "$PROJECTS")" = "0" ]; then

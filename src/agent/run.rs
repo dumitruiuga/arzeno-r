@@ -377,6 +377,9 @@ impl Agent {
                 host.metrics(metrics);
             }
             if !completion.reasoning.trim().is_empty() {
+                // Streamed updates are throttled, so the open entry may lack the last words. The page closes the open entry
+                // in place only when the final text equals it; otherwise it keeps the cut-off one and adds a second.
+                host.thinking(&completion.reasoning, true);
                 host.thinking(&completion.reasoning, false);
             }
             if !completion.content.trim().is_empty() {
@@ -965,6 +968,8 @@ pub(crate) mod tests {
         pub refuse_with: Option<String>,
         pub answer: Option<String>,
         pub plan_ok: bool,
+        /// Every thinking update with its streaming flag, in order.
+        pub thoughts: Mutex<Vec<(String, bool)>>,
     }
 
     impl Recorder {
@@ -984,6 +989,7 @@ pub(crate) mod tests {
             }
         }
         fn thinking(&self, content: &str, streaming: bool) {
+            self.thoughts.lock().unwrap().push((content.to_string(), streaming));
             if !streaming {
                 self.log(format!("thinking:{content}"));
             }
@@ -1037,6 +1043,26 @@ pub(crate) mod tests {
 
     async fn run(agent: &mut Agent, host: &Recorder, prompt: &str, mode: &str) {
         agent.run(prompt, mode, &[], "", host, &CancellationToken::new()).await;
+    }
+
+    #[tokio::test]
+    async fn the_open_thinking_entry_has_the_whole_text_when_it_is_closed() {
+        // Chunks that arrive faster than the throttle: the streamed updates may stop short, the final one must not differ
+        // from the last streamed one (the page keeps a cut-off entry and adds a second when they differ).
+        let chunks: Vec<Value> = ["Voi verifica ", "toolchain-urile ", "disponibile. ", "Să rulez o serie de comenzi."].iter().map(|t| json!({ "choices": [{ "delta": { "reasoning_content": t } }] })).collect();
+        let mut body = chunks;
+        body.push(json!({ "choices": [{ "delta": { "content": "gata" } }] }));
+        body.push(json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }));
+        let (base, _) = fake_server(vec![(200, sse(body))]).await;
+        let (mut agent, _) = agent_for(&base, "thinking-whole");
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        let thoughts = host.thoughts.lock().unwrap().clone();
+        let (last, closed) = thoughts.last().unwrap();
+        assert_eq!(last, "Voi verifica toolchain-urile disponibile. Să rulez o serie de comenzi.");
+        assert!(!closed, "the last update closes the entry");
+        let streamed = thoughts.iter().rev().find(|(_, streaming)| *streaming).unwrap();
+        assert_eq!(&streamed.0, last, "the open entry already carries the final text: {thoughts:?}");
     }
 
     #[tokio::test]

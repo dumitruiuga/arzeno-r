@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod auth;
+pub mod browser_stream;
 pub mod file_service;
 pub mod git;
 pub mod http;
@@ -61,9 +62,20 @@ pub struct ServerState {
     cookies: CookieNames,
     login_limiter: Arc<RateLimiter>,
     otp_limiter: Arc<RateLimiter>,
+    /// The agent's browser in the page's Browser tab, made when the first page asks for it.
+    browser: Arc<std::sync::OnceLock<Arc<browser_stream::BrowserStream>>>,
 }
 
 impl ServerState {
+    fn browser_stream(&self) -> Arc<browser_stream::BrowserStream> {
+        self.browser
+            .get_or_init(|| {
+                let env = crate::config::agent_environment(&self.config.agent_home, &self.config.agent_temp);
+                browser_stream::BrowserStream::new(crate::agent::browser::shared(env))
+            })
+            .clone()
+    }
+
     pub fn new(config: ServerConfig, auth: AuthService, hub: ProjectHub) -> Self {
         let cookies = cookie_names(config.allow_insecure_http);
         let config_trash = config.projects_root.join(project_hub::TRASH_FOLDER);
@@ -80,6 +92,7 @@ impl ServerState {
             cookies,
             login_limiter: Arc::new(RateLimiter::new(LOGIN_LIMITS)),
             otp_limiter: Arc::new(RateLimiter::new(ONE_TIME_PASSWORD_LIMITS)),
+            browser: Arc::default(),
         }
     }
 
@@ -1027,6 +1040,31 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
         });
     }
 
+    // The live browser view of this page: what the stream sends goes out on the "srv" channel, and the user's input
+    // is applied in the order it was made.
+    static NEXT_WATCHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let watcher = NEXT_WATCHER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (watch_tx, mut watch_rx) = mpsc::channel::<Value>(64);
+    {
+        let out = out.clone();
+        tokio::spawn(async move {
+            while let Some(body) = watch_rx.recv().await {
+                if out.send(Message::Text(frame("srv", body).into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Value>();
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            while let Some(event) = input_rx.recv().await {
+                state.browser_stream().input(&event).await;
+            }
+        });
+    }
+
     let mut session_check = tokio::time::interval(SESSION_CHECK);
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut alive = true;
@@ -1044,6 +1082,30 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
                     // Liveness probe from the page: answered at once.
                     Some("srv") => {
                         let msg = value.get("msg").cloned().unwrap_or(Value::Null);
+                        match msg["type"].as_str() {
+                            Some("browser-watch") => {
+                                let (stream, tx, on) = (state.browser_stream(), watch_tx.clone(), msg["on"] == json!(true));
+                                tokio::spawn(async move { stream.watch(watcher, tx, on).await });
+                            }
+                            Some("browser-input") => {
+                                let _ = input_tx.send(msg["event"].clone());
+                            }
+                            Some("browser-nav") => {
+                                let stream = state.browser_stream();
+                                let (action, url) = (msg["action"].as_str().unwrap_or("").to_string(), msg["url"].as_str().map(str::to_string));
+                                tokio::spawn(async move { stream.navigate(&action, url.as_deref()).await });
+                            }
+                            Some("browser-tab") => {
+                                let stream = state.browser_stream();
+                                let id = msg["id"].as_str().unwrap_or("").to_string();
+                                tokio::spawn(async move { stream.focus_tab(&id).await });
+                            }
+                            Some("browser-viewport") => {
+                                let (stream, phone) = (state.browser_stream(), msg["mode"] == "phone");
+                                tokio::spawn(async move { stream.set_viewport(phone).await });
+                            }
+                            _ => {}
+                        }
                         if msg["type"] == "host-dialog-answer" {
                             if let (Some(controller), Some(id)) = (controller.clone(), msg["id"].as_str()) {
                                 controller.dialog_answer(id, msg["result"].clone());
@@ -1082,6 +1144,10 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
             }
         }
     }
+    if state.browser.get().is_some() {
+        let stream = state.browser_stream();
+        tokio::spawn(async move { stream.unwatch(watcher).await });
+    }
     drop(out);
     let _ = writer.await;
 }
@@ -1110,6 +1176,9 @@ pub fn open(config: ServerConfig, scrypt: ScryptParams) -> Result<(ServerState, 
         shells: crate::agent::shell::BackgroundShells::default(),
         projects: Box::new(move || names.project_names().into_iter().filter_map(|n| names.project_path(&n).map(|path| (n, path))).collect()),
         trusted: Box::new(move |name| trust.is_trusted(name)),
+        hide: { let hub = hub.clone(); Box::new(move |name| hub.set_hidden(name, true)) },
+        hidden: { let hub = hub.clone(); Box::new(move |name| hub.is_hidden(name)) },
+        open_conversation: { let hub = hub.clone(); Box::new(move |name, id| { hub.set_hidden(name, false); if let Some(controller) = hub.controller(name) { controller.select_conversation(id); } }) },
         store_options: Default::default(),
     }));
     Ok((ServerState::new((*config).clone(), auth, hub), otp))

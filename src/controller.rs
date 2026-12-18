@@ -34,6 +34,12 @@ pub struct AppContext {
     /// Names and folders of the projects, for the project list and the global search.
     pub projects: Box<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>,
     pub trusted: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Takes a project off the sidebar list (the folder stays).
+    pub hide: Box<dyn Fn(&str) + Send + Sync>,
+    /// Whether a project was taken off the sidebar list.
+    pub hidden: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Makes a conversation the active one of another project, for the page that opens it next.
+    pub open_conversation: Box<dyn Fn(&str, &str) + Send + Sync>,
     /// How the skills catalog is reached (tests replace it).
     pub store_options: crate::agent::skills::StoreOptions,
 }
@@ -290,6 +296,31 @@ impl Controller {
             }
             kind @ ("install-store-item" | "uninstall-store-item" | "check-store-update" | "update-store-item" | "search-store") => inner.store_action(kind, &message).await,
             "remove-installed" => inner.remove_installed(&text(&message, "path")),
+            // The sidebar: the page asks, the server tells it where to go (as the TypeScript server does).
+            "open-folder" => inner.emit(json!({ "__srv": { "type": "new-project" } })),
+            "project-switch" => {
+                if let Some(name) = inner.project_named_by_path(&text(&message, "path")) {
+                    inner.emit(json!({ "__srv": { "type": "navigate", "project": name } }));
+                }
+            }
+            "project-remove" => {
+                if let Some(name) = inner.project_named_by_path(&text(&message, "path")) {
+                    if name != inner.name {
+                        (inner.ctx.hide)(&name);
+                        inner.emit(inner.projects_message());
+                    }
+                }
+            }
+            "conversation-open" => {
+                let id = text(&message, "conversationId");
+                let target = inner.project_named_by_path(&text(&message, "projectPath")).unwrap_or_else(|| inner.name.clone());
+                if target == inner.name {
+                    inner.select_conversation_id(&id);
+                } else {
+                    (inner.ctx.open_conversation)(&target, &id);
+                    inner.emit(json!({ "__srv": { "type": "navigate", "project": target } }));
+                }
+            }
             // Desktop and VS Code only, or not available in this server yet: the page copes without an answer.
             _ => {}
         }
@@ -360,9 +391,29 @@ impl Inner {
         json!({ "type": "context-info", "usedTokens": messages_tokens + tool_tokens + system_tokens, "maxTokens": window, "reservedTokens": output_token_budget(window), "messagesTokens": messages_tokens, "toolTokens": tool_tokens, "systemTokens": system_tokens })
     }
 
+    fn project_named_by_path(&self, path: &str) -> Option<String> {
+        let wanted = Path::new(path);
+        (self.ctx.projects)().into_iter().find(|(_, folder)| folder == wanted || folder.to_string_lossy() == path).map(|(name, _)| name)
+    }
+
+    /// Makes an existing conversation the active one and sends the page what it shows for it.
+    fn select_conversation_id(&self, id: &str) -> bool {
+        let found = self.st.lock().unwrap().conversations.iter().any(|c| c["id"] == id);
+        if found {
+            self.st.lock().unwrap().active = id.to_string();
+            self.persist();
+            self.emit(self.conversation_message());
+            self.emit(self.list_message());
+            self.emit(self.status_message());
+            self.emit(self.work_message());
+            self.emit(self.context_info());
+        }
+        found
+    }
+
     fn projects_message(&self) -> Value {
         let working = !self.runs.lock().unwrap().is_empty();
-        let projects: Vec<Value> = (self.ctx.projects)().into_iter().map(|(name, path)| json!({ "name": name, "path": path.to_string_lossy(), "active": name == self.name, "working": name == self.name && working })).collect();
+        let projects: Vec<Value> = (self.ctx.projects)().into_iter().filter(|(name, _)| *name == self.name || !(self.ctx.hidden)(name)).map(|(name, path)| json!({ "name": name, "path": path.to_string_lossy(), "active": name == self.name, "working": name == self.name && working })).collect();
         json!({ "type": "projects", "projects": projects })
     }
 
@@ -1355,6 +1406,9 @@ mod tests {
             shells: BackgroundShells::default(),
             projects: Box::new(move || vec![("demo".to_string(), projects_root.join("demo"))]),
             trusted: Box::new(|_| true),
+            hide: Box::new(|_| {}),
+            hidden: Box::new(|_| false),
+            open_conversation: Box::new(|_, _| {}),
             store_options: store,
         });
         let controller = Controller::new("demo".into(), root.clone(), ctx.clone());
@@ -1989,5 +2043,27 @@ mod tests {
         assert_eq!(names, ["run_terminal", "shell_output", "kill_shell", "web_fetch", "browser"]);
         let prompt = lite["messages"][0]["content"].as_str().unwrap();
         assert!(prompt.starts_with("You are a coding agent working in ") && !prompt.contains("# Tone and style") && prompt.len() < 1500, "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn the_sidebar_switches_projects_opens_the_new_project_dialog_and_ignores_unknown_paths() {
+        let mut r = rig("sidebar", "http://127.0.0.1:9/v1");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let path = (r.ctx.projects)()[0].1.to_string_lossy().into_owned();
+        r.controller.handle(json!({ "type": "project-switch", "path": path }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["__srv"]["type"] == "navigate").await;
+        assert_eq!(got.last().unwrap()["__srv"]["project"], "demo");
+        r.controller.handle(json!({ "type": "open-folder" }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["__srv"]["type"] == "new-project").await;
+        // A path that is not a project of this server goes nowhere; removing the open project is refused.
+        r.controller.handle(json!({ "type": "project-switch", "path": "/nowhere/else" }), &tx).await;
+        r.controller.handle(json!({ "type": "project-remove", "path": path }), &tx).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut extra = Vec::new();
+        while let Ok(e) = r.events.try_recv() {
+            extra.push(e);
+        }
+        assert!(!extra.iter().any(|e| e["__srv"]["type"] == "navigate"), "{extra:?}");
     }
 }

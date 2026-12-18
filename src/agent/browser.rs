@@ -210,6 +210,8 @@ pub struct BrowserSession {
     state: Arc<Mutex<State>>,
     connection: tokio::sync::Mutex<Option<Arc<Cdp>>>,
     child: tokio::sync::Mutex<Option<tokio::process::Child>>,
+    /// Screencast frames of the live view: (CDP session id, the event's params).
+    frames: tokio::sync::broadcast::Sender<(String, Value)>,
 }
 
 fn scripts() -> &'static HashMap<String, String> {
@@ -299,13 +301,45 @@ type Located = Value;
 
 impl BrowserSession {
     pub fn new(options: BrowserOptions) -> Arc<Self> {
-        Arc::new(Self { options, state: Arc::default(), connection: tokio::sync::Mutex::new(None), child: tokio::sync::Mutex::new(None) })
+        Arc::new(Self { options, state: Arc::default(), connection: tokio::sync::Mutex::new(None), child: tokio::sync::Mutex::new(None), frames: tokio::sync::broadcast::channel(8).0 })
     }
 
     /// Host of the active tab, for approval scopes ("clicks on example.com").
     pub fn active_host(&self) -> String {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.as_ref().and_then(|id| state.tabs.iter().find(|t| &t.target_id == id)).and_then(|t| reqwest::Url::parse(&t.url).ok()).and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    // ----- The live view (the page's Browser tab) -----
+
+    pub fn subscribe_frames(&self) -> tokio::sync::broadcast::Receiver<(String, Value)> {
+        self.frames.subscribe()
+    }
+
+    /// Whether a browser is running, and its tabs: `{ id, title, url, active }`. Starts nothing.
+    pub fn view_state(&self) -> (bool, Vec<Value>) {
+        let open = self.connection.try_lock().map(|c| c.as_ref().map(|c| !c.closed.load(Ordering::SeqCst)).unwrap_or(false)).unwrap_or(true);
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let tabs = state.tabs.iter().map(|t| json!({ "id": t.target_id, "title": t.title, "url": t.url, "active": state.active.as_deref() == Some(t.target_id.as_str()) })).collect();
+        (open, tabs)
+    }
+
+    /// The active tab: connection, target id and CDP session id (starts the browser when it is not running).
+    pub async fn live_target(&self) -> Result<(Arc<Cdp>, String, String), String> {
+        self.active().await
+    }
+
+    /// Makes a tab of the browser the active one.
+    pub async fn focus_tab(&self, target_id: &str) -> Result<(), String> {
+        if self.with_tab(target_id, |_| ()).is_none() {
+            return Err("That tab no longer exists.".into());
+        }
+        self.activate(target_id).await
+    }
+
+    /// Opens an address (a typed one is completed like in the agent's `open`), in the active tab or a new one.
+    pub async fn go_to(&self, url: &str, new_tab: bool) -> Result<(), String> {
+        self.open(url, new_tab).await.map(|_| ())
     }
 
     // ----- Connecting -----
@@ -325,6 +359,8 @@ impl BrowserSession {
             return Ok(existing.clone());
         }
         std::fs::create_dir_all(&self.options.profile_dir).map_err(|e| format!("Could not create the browser profile: {e}"))?;
+        // The server may be root while the browser runs as the agent's user: the profile must be the browser's to write.
+        crate::identity::claim_tree(&self.options.profile_dir);
         // A window from an earlier run may still be open: its DevToolsActivePort file still points at it.
         let mut url = self.endpoint_from_port_file().await;
         if url.is_none() {
@@ -350,9 +386,16 @@ impl BrowserSession {
             }
         }
         let (state, state_for_close) = (self.state.clone(), self.state.clone());
+        let frames = self.frames.clone();
         let connection = Cdp::connect(
             &url.unwrap(),
-            move |method, params, session| on_event(&state, method, params, session),
+            move |method, params, session| {
+                if method == "Page.screencastFrame" {
+                    let _ = frames.send((session.unwrap_or_default().to_string(), params.clone()));
+                    return None;
+                }
+                on_event(&state, method, params, session)
+            },
             move || {
                 let mut state = state_for_close.lock().unwrap_or_else(|e| e.into_inner());
                 state.tabs.clear();
