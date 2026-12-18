@@ -24,6 +24,8 @@ pub const MAX_TOOL_CALLS_PER_RESPONSE: usize = 16;
 pub const MAX_PROVIDER_RETRIES: u32 = 4;
 pub const MAX_LENGTH_RECOVERIES: u32 = 3;
 pub const MAX_EMPTY_NUDGES: u32 = 2;
+/// How many times a request the model server refused as too long is squeezed and sent again.
+pub const MAX_OVERFLOW_ROUNDS: u32 = 4;
 /// How many times an active goal sends the agent back to work after it gave a final answer.
 pub const MAX_GOAL_ROUNDS: u32 = 6;
 /// Sub-agents report back sooner than the parent: on a local model every step can take minutes.
@@ -104,6 +106,34 @@ pub struct Agent {
     mcp: Option<Arc<super::mcp::McpBridge>>,
     /// Hidden tools the model found with tool_search.
     found_deferred: Mutex<HashSet<String>>,
+    /// The context window the model server said it really has, when that is smaller than the one in the settings.
+    learned_window: Option<u64>,
+}
+
+/// A refusal because the conversation does not fit the context window: the tokens the request had and the window the
+/// server has, when its message says them ("115485 tokens exceeds the 95232-token context window").
+pub fn context_overflow(error: &ProviderError) -> Option<(Option<u64>, Option<u64>)> {
+    let (status, message) = match error {
+        ProviderError::Http { status, message } => (*status, message.as_str()),
+        ProviderError::Other(message) => (0, message.as_str()),
+        ProviderError::Cancelled => return None,
+    };
+    if status == 429 || status >= 500 {
+        return None;
+    }
+    let lower = message.to_lowercase();
+    let says = ["message too long", "prompt is too long", "context length", "context_length", "context window", "context size", "maximum context", "too many tokens", "exceeds the available context", "input is too long", "reduce the length"].iter().any(|k| lower.contains(k));
+    if !says {
+        return None;
+    }
+    let mut numbers: Vec<u64> = regex::Regex::new(r"\d[\d,]{3,}").unwrap().find_iter(message).filter_map(|m| m.as_str().replace(',', "").parse().ok()).collect();
+    numbers.retain(|n| *n >= 1000);
+    numbers.dedup();
+    Some(match numbers.as_slice() {
+        [a, b, ..] => (Some(*a.max(b)), Some(*a.min(b))),
+        [a] => (None, Some(*a)),
+        [] => (None, None),
+    })
 }
 
 fn message_tokens(message: &Value) -> u64 {
@@ -130,7 +160,7 @@ pub fn build_user_content(prompt: &str, attachments: &[Value]) -> String {
 impl Agent {
     pub fn new(root: PathBuf, settings: Value, options: AgentOptions, shells: super::shell::BackgroundShells) -> Self {
         let exec_options = super::exec::ExecOptions { env: options.env.clone(), shell_owner: options.shell_owner.clone(), shells: shells.clone(), web: options.web.clone(), skills: super::exec::SkillsConfig { trusted: options.trusted, home: options.home.clone(), store: options.store.clone() } };
-        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()) };
+        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None };
         agent.executor.set_settings(agent.settings.clone());
         agent
     }
@@ -247,6 +277,49 @@ impl Agent {
 
     /// Clears the tool results older than the last few messages, then drops the oldest steps while over budget.
     /// Returns what was done, for the thinking note.
+    /// What compaction cannot drop: a few huge messages among the recent ones (a pasted log, a big file read, a long
+    /// command output). The biggest are cut to their beginning and end, a note says how much, until the conversation fits.
+    pub fn cut_oversized(&mut self, budget_tokens: u64) -> Option<String> {
+        let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
+        let mut cut = 0u32;
+        while total(&self.history) > budget_tokens && cut < 40 {
+            let Some((index, tokens)) = self.history.iter().enumerate().map(|(i, m)| (i, message_tokens(m))).max_by_key(|(_, t)| *t) else { break };
+            if tokens <= 700 {
+                break;
+            }
+            let excess = total(&self.history) - budget_tokens;
+            let keep_tokens = tokens.saturating_sub(excess).max(500).min(tokens * 2 / 3);
+            let keep_chars = (keep_tokens * 4) as usize;
+            let message = &mut self.history[index];
+            let note = |removed: u64| format!("\n[... about {removed} tokens cut out of the middle to fit the model's context window ...]\n");
+            if let Some(text) = message["content"].as_str().map(str::to_string).filter(|t| t.chars().count() > keep_chars) {
+                let chars: Vec<char> = text.chars().collect();
+                let (head, tail) = (keep_chars * 7 / 10, keep_chars * 3 / 10);
+                let removed = estimate_tokens(&chars[head..chars.len() - tail].iter().collect::<String>());
+                message["content"] = json!(format!("{}{}{}", chars[..head].iter().collect::<String>(), note(removed), chars[chars.len() - tail..].iter().collect::<String>()));
+            } else if let Some(parts) = message["content"].as_array_mut() {
+                for part in parts.iter_mut().filter(|p| p["type"] == "text") {
+                    if let Some(text) = part["text"].as_str().map(str::to_string).filter(|t| t.chars().count() > keep_chars) {
+                        let chars: Vec<char> = text.chars().collect();
+                        let (head, tail) = (keep_chars * 7 / 10, keep_chars * 3 / 10);
+                        part["text"] = json!(format!("{}{}{}", chars[..head].iter().collect::<String>(), note(estimate_tokens(&text) / 2), chars[chars.len() - tail..].iter().collect::<String>()));
+                    }
+                }
+            } else if let Some(calls) = message["tool_calls"].as_array_mut() {
+                // Huge arguments (a file written in one call): the call stays, its text goes.
+                for call in calls.iter_mut() {
+                    if call["function"]["arguments"].as_str().map(|a| a.chars().count() > keep_chars).unwrap_or(false) {
+                        call["function"]["arguments"] = json!("{\"note\":\"The arguments of this call were cut to fit the model's context window.\"}");
+                    }
+                }
+            } else {
+                break;
+            }
+            cut += 1;
+        }
+        (cut > 0).then(|| format!("{cut} large message(s) were shortened to fit the context window."))
+    }
+
     pub fn compact(&mut self, budget_tokens: u64) -> Option<String> {
         let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
         if total(&self.history) <= budget_tokens {
@@ -323,6 +396,7 @@ impl Agent {
         host.status("thinking");
 
         let mut step = 0usize;
+        let (mut overflow_rounds, mut squeeze) = (0u32, 1.0f64);
         loop {
             if cancel.is_cancelled() {
                 return Self::stopped(host);
@@ -347,13 +421,18 @@ impl Agent {
                 self.history.push(json!({ "role": "user", "content": format!("<system-reminder>The user added this while you were working: {note}</system-reminder>") }));
             }
             let system = self.system_prompt(&mode, &tools, specialist);
-            let window = context_window(&self.settings);
-            let threshold = self.settings["contextCompactionThreshold"].as_f64().unwrap_or(0.75);
+            let window = self.learned_window.map(|l| l.min(context_window(&self.settings))).unwrap_or_else(|| context_window(&self.settings));
+            let threshold = self.settings["contextCompactionThreshold"].as_f64().unwrap_or(0.75) * squeeze;
             let output_budget = output_token_budget(window);
             let tool_tokens = if forcing { 0 } else { estimate_tokens(&Value::Array(tools.clone()).to_string()) };
             let allowance = ((window as f64 * threshold) as u64).saturating_sub(estimate_tokens(&system) + tool_tokens + output_budget);
             if let Some(note) = self.compact(allowance.max(2000)) {
                 host.thinking(&note, false);
+            }
+            if overflow_rounds > 0 {
+                if let Some(note) = self.cut_oversized(allowance.max(1500)) {
+                    host.thinking(&note, false);
+                }
             }
 
             let mut messages = vec![json!({ "role": "system", "content": system })];
@@ -369,6 +448,23 @@ impl Agent {
             let completion = match self.request_model(&request, host, cancel).await {
                 Ok(done) => done,
                 Err(ProviderError::Cancelled) => return Self::stopped(host),
+                // The server refused the request as too long: squeeze the conversation (compact it, then cut the
+                // biggest messages) and send it again, up to a few rounds, each one tighter.
+                Err(error) if overflow_rounds < MAX_OVERFLOW_ROUNDS && context_overflow(&error).is_some() => {
+                    let (used, limit) = context_overflow(&error).unwrap_or((None, None));
+                    overflow_rounds += 1;
+                    if let Some(limit) = limit {
+                        self.learned_window = Some(limit);
+                    }
+                    let ratio = match (used, limit) {
+                        (Some(used), Some(limit)) if used > 0 => (limit as f64 / used as f64 * 0.85).clamp(0.2, 0.9),
+                        _ => 0.7,
+                    };
+                    squeeze *= ratio;
+                    host.thinking(&format!("The conversation does not fit the model's context window{}. Compacting it and trying again ({overflow_rounds}/{MAX_OVERFLOW_ROUNDS}).", match (used, limit) { (Some(u), Some(l)) => format!(" ({u} tokens, the window is {l})"), _ => String::new() }), false);
+                    step = step.saturating_sub(1);
+                    continue;
+                }
                 Err(error) => {
                     host.tool_progress(None);
                     host.error(&error.to_string());
@@ -572,7 +668,7 @@ impl Agent {
             };
             match complete(&self.client, &provider, request, stream, idle, cancel, &mut on_delta).await {
                 Ok(done) => return Ok(done),
-                Err(error) if error.retryable() && attempt < MAX_PROVIDER_RETRIES => {
+                Err(error) if error.retryable() && context_overflow(&error).is_none() && attempt < MAX_PROVIDER_RETRIES => {
                     attempt += 1;
                     host.thinking(&format!("The model server failed ({error}). Trying again ({attempt}/{MAX_PROVIDER_RETRIES})..."), false);
                     tokio::select! {
@@ -1111,6 +1207,52 @@ pub(crate) mod tests {
         run(&mut agent, &host, "hi", "agent").await;
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(host.goals.lock().unwrap().clone(), vec![None]);
+    }
+
+    #[test]
+    fn a_refusal_as_too_long_is_told_apart_and_its_numbers_are_read() {
+        let http = |status: u16, message: &str| ProviderError::Http { status, message: message.to_string() };
+        assert_eq!(context_overflow(&http(400, "Message too long: 115485 tokens exceeds the 95232-token context window. Try increasing the Context Length")), Some((Some(115485), Some(95232))));
+        assert_eq!(context_overflow(&http(400, "request (12,345 tokens) exceeds the available context size (8,192 tokens)")), Some((Some(12345), Some(8192))));
+        assert_eq!(context_overflow(&http(400, "This model's maximum context length is 8192 tokens.")), Some((None, Some(8192))));
+        assert_eq!(context_overflow(&ProviderError::Other("prompt is too long".into())), Some((None, None)));
+        // Other failures are not this one.
+        assert_eq!(context_overflow(&http(429, "Rate limit: too many tokens per minute")), None);
+        assert_eq!(context_overflow(&http(500, "context window error")), None);
+        assert_eq!(context_overflow(&http(401, "Invalid API key")), None);
+        assert_eq!(context_overflow(&ProviderError::Cancelled), None);
+    }
+
+    #[tokio::test]
+    async fn a_request_the_server_refuses_as_too_long_is_squeezed_and_sent_again() {
+        // The server's real window is smaller than the settings say: anything over ~40 000 characters is refused.
+        let (base, seen) = smart_server(|body| {
+            if body.to_string().len() > 40_000 {
+                (400, r#"{"error":{"message":"Message too long: 115485 tokens exceeds the 95232-token context window. Try increasing the Context Length"}}"#.to_string(), 0)
+            } else {
+                let (status, text) = text_reply("Compressed, and here is the answer.");
+                (status, text, 0)
+            }
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "overflow");
+        let mut settings = agent.settings.clone();
+        settings["providers"][0]["modelContexts"] = json!({ "test-model": 1_000_000 });
+        agent.update_settings(settings);
+        // A conversation with a huge tool result among the recent messages: compaction alone cannot drop it.
+        agent.history.push(json!({ "role": "user", "content": "read the log" }));
+        agent.history.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "t1", "type": "function", "function": { "name": "read_file", "arguments": "{\"file_path\":\"big.log\"}" } }] }));
+        agent.history.push(json!({ "role": "tool", "tool_call_id": "t1", "content": "line of the log\n".repeat(30_000) }));
+        let host = Recorder::default();
+        run(&mut agent, &host, "what does it say?", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        assert!(requests.len() >= 2, "the first request was refused and another was sent");
+        assert!(requests.first().unwrap().to_string().len() > 40_000 && requests.last().unwrap().to_string().len() <= 40_000, "the last one fits");
+        assert!(host.lines().iter().any(|l| l == "message:Compressed, and here is the answer."), "the run went on to an answer: {:?}", host.lines());
+        assert!(host.thoughts.lock().unwrap().iter().any(|(t, _)| t.contains("does not fit the model's context window (115485 tokens, the window is 95232)")));
+        assert_eq!(agent.learned_window, Some(95232));
+        let tool = agent.history.iter().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string();
+        assert!(tool.contains("cut out of the middle") && tool.starts_with("line of the log"), "{}", &tool[..80.min(tool.len())]);
     }
 
     #[tokio::test]

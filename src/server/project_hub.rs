@@ -229,6 +229,14 @@ impl ProjectHub {
         self.controllers.lock().unwrap().get(name).cloned()
     }
 
+    /// Every open page gets the project list again: which projects work has changed.
+    pub fn refresh_project_lists(&self) {
+        let controllers: Vec<Controller> = self.controllers.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for controller in controllers {
+            controller.refresh_projects();
+        }
+    }
+
     pub fn is_working(&self, name: &str) -> bool {
         self.existing_controller(name).map(|c| c.is_working()).unwrap_or(false)
     }

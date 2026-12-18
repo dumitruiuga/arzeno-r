@@ -1178,6 +1178,8 @@ pub fn open(config: ServerConfig, scrypt: ScryptParams) -> Result<(ServerState, 
         trusted: Box::new(move |name| trust.is_trusted(name)),
         hide: { let hub = hub.clone(); Box::new(move |name| hub.set_hidden(name, true)) },
         hidden: { let hub = hub.clone(); Box::new(move |name| hub.is_hidden(name)) },
+        working: { let hub = hub.clone(); Box::new(move |name| hub.is_working(name)) },
+        refresh_projects: { let hub = hub.clone(); Box::new(move || hub.refresh_project_lists()) },
         open_conversation: { let hub = hub.clone(); Box::new(move |name, id| { hub.set_hidden(name, false); if let Some(controller) = hub.controller(name) { controller.select_conversation(id); } }) },
         store_options: Default::default(),
     }));
