@@ -24,6 +24,8 @@ pub const MAX_TOOL_CALLS_PER_RESPONSE: usize = 16;
 pub const MAX_PROVIDER_RETRIES: u32 = 4;
 pub const MAX_LENGTH_RECOVERIES: u32 = 3;
 pub const MAX_EMPTY_NUDGES: u32 = 2;
+/// How many times an active goal sends the agent back to work after it gave a final answer.
+pub const MAX_GOAL_ROUNDS: u32 = 6;
 /// Sub-agents report back sooner than the parent: on a local model every step can take minutes.
 /// A fetched page longer than this is condensed when the model asked a question about it.
 pub const WEB_SUMMARY_THRESHOLD: usize = 12_000;
@@ -63,6 +65,8 @@ pub trait Host: Send + Sync {
     fn error(&self, message: &str);
     fn metrics(&self, metrics: &Value);
     fn mode_changed(&self, mode: &str);
+    /// The active goal (marathon mode or the goal tool), or none once it ends or is complete.
+    fn goal(&self, _goal: Option<&str>) {}
     async fn approve(&self, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval;
     async fn ask_user(&self, question: &str, options: &[Value], multi_select: bool) -> Option<String>;
     async fn plan_approval(&self, plan: &str) -> (bool, Option<String>);
@@ -296,7 +300,17 @@ impl Agent {
             }
         }
         let mut stop_hook_runs = 0u32;
+        let mut goal_rounds = 0u32;
         let mut mode = mode.to_string();
+        // Marathon mode: the request itself is the goal, so the agent is sent back to work until it completes it or says it is blocked.
+        if self.settings["marathonMode"] == json!(true) && self.options.subagent.is_none() && mode == "agent" {
+            let request: String = prompt.trim().chars().take(600).collect();
+            self.executor.set_auto_goal(format!("{request}\n(Set automatically for this request. Verify the result with a test, build or other check before completing the goal.)"));
+            self.found_deferred.lock().unwrap_or_else(|e| e.into_inner()).insert("goal".to_string());
+        }
+        if self.options.subagent.is_none() {
+            host.goal(self.executor.active_goal().as_deref());
+        }
         let mut tools = self.tools_now(&mode);
         let mut offered: HashSet<String> = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
         let max_steps = match self.options.subagent {
@@ -427,6 +441,18 @@ impl Agent {
                         continue;
                     }
                 }
+                // An active goal keeps the agent going until it is complete, blocked or paused.
+                if self.options.subagent.is_none() {
+                    if let Some(goal) = self.executor.active_goal() {
+                        if goal_rounds < MAX_GOAL_ROUNDS {
+                            goal_rounds += 1;
+                            host.thinking(&format!("The goal is not complete yet; continuing ({goal_rounds}/{MAX_GOAL_ROUNDS})."), false);
+                            self.history.push(json!({ "role": "user", "content": format!("The goal is still active: {goal}\nContinue working toward it with the tools. When it is met and verified, call goal with action \"complete\" and a reason saying what you checked and what it showed; if you need something only the user can give, call goal with action \"blocked\" and say what you need.") }));
+                            continue;
+                        }
+                        host.agent_message(&format!("The goal was not marked complete after {MAX_GOAL_ROUNDS} rounds, so I am stopping here. Write \"continue\" to keep going."), false, None);
+                    }
+                }
                 break;
             }
 
@@ -462,6 +488,9 @@ impl Agent {
                     self.history.push(json!({ "role": "tool", "tool_call_id": call.id, "content": cap_output(&text, TOOL_RESULT_CHAR_LIMIT) }));
                     if call.name == "exit_plan_mode" && result.success {
                         mode_switch = Some("agent".into());
+                    }
+                    if call.name == "goal" && self.options.subagent.is_none() {
+                        host.goal(self.executor.active_goal().as_deref());
                     }
                 }
             }
@@ -970,6 +999,8 @@ pub(crate) mod tests {
         pub plan_ok: bool,
         /// Every thinking update with its streaming flag, in order.
         pub thoughts: Mutex<Vec<(String, bool)>>,
+        /// Every goal update the page would get.
+        pub goals: Mutex<Vec<Option<String>>>,
     }
 
     impl Recorder {
@@ -1013,6 +1044,9 @@ pub(crate) mod tests {
         fn mode_changed(&self, mode: &str) {
             self.log(format!("mode:{mode}"));
         }
+        fn goal(&self, goal: Option<&str>) {
+            self.goals.lock().unwrap().push(goal.map(str::to_string));
+        }
         async fn approve(&self, tool: &str, _: &Value, meta: &ApprovalMeta) -> Approval {
             self.approvals.lock().unwrap().push((tool.to_string(), meta.clone()));
             if meta.read_only || self.approve_all {
@@ -1043,6 +1077,40 @@ pub(crate) mod tests {
 
     async fn run(agent: &mut Agent, host: &Recorder, prompt: &str, mode: &str) {
         agent.run(prompt, mode, &[], "", host, &CancellationToken::new()).await;
+    }
+
+    #[tokio::test]
+    async fn marathon_mode_sets_a_goal_that_sends_the_agent_back_until_it_is_completed() {
+        let (base, seen) = fake_server(vec![
+            text_reply("Status report: started."),
+            tool_reply(vec![("g1", "goal", json!({ "action": "complete", "reason": "ran the tests: all pass" }))]),
+            text_reply("All done."),
+        ])
+        .await;
+        let (mut agent, _) = agent_for(&base, "marathon-goal");
+        let mut settings = agent.settings.clone();
+        settings["marathonMode"] = json!(true);
+        agent.update_settings(settings);
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "get the tests green", "agent").await;
+        let goals = host.goals.lock().unwrap().clone();
+        assert!(goals.first().unwrap().as_ref().unwrap().starts_with("get the tests green"), "{goals:?}");
+        assert_eq!(goals.last().unwrap(), &None, "completing the goal clears it: {goals:?}");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "the final answer was answered once more, then the goal was completed");
+        let second = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(second.starts_with("The goal is still active: get the tests green"), "{second}");
+        assert!(host.lines().iter().any(|l| l == "message:All done."), "{:?}", host.lines());
+    }
+
+    #[tokio::test]
+    async fn without_marathon_mode_there_is_no_goal_and_a_final_answer_ends_the_run() {
+        let (base, seen) = fake_server(vec![text_reply("Hello there")]).await;
+        let (mut agent, _) = agent_for(&base, "no-goal");
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(host.goals.lock().unwrap().clone(), vec![None]);
     }
 
     #[tokio::test]
@@ -1768,7 +1836,7 @@ pub(crate) mod tests {
         let offered = tools_of(&requests[0]);
         assert!(["echo", "fail", "slow"].iter().all(|t| offered.contains(&t.to_string())), "a small server's tools are listed: {offered:?}");
         let search = requests[0]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "tool_search").unwrap().clone();
-        assert!(search["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills."), "tool_search stays while the rare built-in tools are hidden, but no MCP tool is");
+        assert!(search["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills, goal."), "tool_search stays while the rare built-in tools are hidden, but no MCP tool is");
         assert_eq!(tool_results(&requests[1]), ["echo: hi\nfrom-settings", "Error: it failed"]);
         let approvals = host.approvals.lock().unwrap();
         let echo = approvals.iter().find(|(t, _)| t == "echo").unwrap();
@@ -1809,12 +1877,12 @@ pub(crate) mod tests {
         let first = tools_of(&requests[0]);
         assert!(first.contains(&"tool_search".to_string()) && !first.iter().any(|t| t.starts_with("extra_")), "{first:?}");
         let search = requests[0]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "tool_search").unwrap().clone();
-        assert!(search["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills and MCP tools."));
+        assert!(search["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills, goal and MCP tools."));
         assert_eq!(tool_results(&requests[1]), [(5..=11).map(|i| format!("- extra_{i}: Extra tool {i}")).collect::<Vec<_>>().join("\n").replace("- extra_5", "Now available to call:\n- extra_5")], "a one-character word is ignored, so every extra tool matches");
         let second = tools_of(&requests[1]);
         assert!((5..=11).all(|i| second.contains(&format!("extra_{i}"))) && second.contains(&"tool_search".to_string()), "what was found is added, and the built-in extras are still hidden: {second:?}");
         let search2 = requests[1]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "tool_search").unwrap().clone();
-        assert!(search2["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills and MCP tools."), "echo, fail, slow and image were not found: they stay hidden");
+        assert!(search2["function"]["description"].as_str().unwrap().ends_with("Not listed yet: install_skill, search_skills, goal and MCP tools."), "echo, fail, slow and image were not found: they stay hidden");
         assert!(tool_results(&requests[2])[1].starts_with("Error: MCP tool call failed: unknown tool extra_7"), "and it reaches its server");
         // A search that matches nothing says what is left.
         let (base2, seen2) = smart_server(|body| {
@@ -1825,7 +1893,7 @@ pub(crate) mod tests {
         let (mut other, _) = agent_for(&base2, "mcp-deferred2");
         other.set_mcp(Some(bridge.clone()));
         run(&mut other, &Recorder::default(), "nothing", "agent").await;
-        assert!(tool_results(seen2.lock().unwrap().last().unwrap())[0].starts_with("No hidden tool matches \"zzzz\". 13 hidden tools remain"));
+        assert!(tool_results(seen2.lock().unwrap().last().unwrap())[0].starts_with("No hidden tool matches \"zzzz\". 14 hidden tools remain"));
         bridge.shutdown().await;
     }
 
@@ -1849,7 +1917,7 @@ pub(crate) mod tests {
         assert!(found.starts_with("Now available to call:\n- ") && found.contains("search_skills") && found.contains("install_skill"), "{found}");
         let second = tools_of(&requests[1]);
         assert!(second.contains(&"install_skill".to_string()) && second.contains(&"search_skills".to_string()));
-        assert!(!second.contains(&"tool_search".to_string()), "nothing is hidden any more");
+        assert!(second.contains(&"tool_search".to_string()), "the goal tool is still hidden, so tool_search stays");
 
         let (base2, seen2) = smart_server(|_| { let r = text_reply("hi"); (r.0, r.1, 0) }).await;
         let (mut eager, _) = agent_for(&base2, "rare-off");

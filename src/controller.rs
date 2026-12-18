@@ -1276,6 +1276,12 @@ impl Host for RunHost {
         }
     }
 
+    fn goal(&self, goal: Option<&str>) {
+        if self.visible() {
+            self.inner.emit(json!({ "type": "goal", "goal": goal }));
+        }
+    }
+
     fn tool_progress(&self, progress: Option<Value>) {
         if self.visible() {
             self.inner.emit(match progress {

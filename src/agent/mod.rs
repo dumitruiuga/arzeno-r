@@ -77,7 +77,7 @@ pub fn subagent_tools(kind: SubagentType) -> Vec<Value> {
     let catalog = catalog();
     match kind {
         SubagentType::Explore => catalog.tools.iter().filter(|t| catalog.explore_tools.iter().any(|n| t["name"] == n.as_str())).cloned().collect(),
-        SubagentType::GeneralPurpose => catalog.tools.iter().filter(|t| !["task", "todo_write", "ask_user", "install_skill", "search_skills"].contains(&t["name"].as_str().unwrap_or(""))).cloned().collect(),
+        SubagentType::GeneralPurpose => catalog.tools.iter().filter(|t| !["task", "todo_write", "ask_user", "install_skill", "search_skills", "goal"].contains(&t["name"].as_str().unwrap_or(""))).cloned().collect(),
     }
 }
 

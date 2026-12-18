@@ -82,6 +82,15 @@ pub struct Executor {
     read_state: Mutex<HashMap<PathBuf, (u128, u64)>>,
     todos: Mutex<Vec<Value>>,
     settings: Mutex<Value>,
+    goal: Mutex<Option<Goal>>,
+}
+
+/// A larger objective the agent keeps working on until it is complete, blocked or paused.
+#[derive(Debug, Clone)]
+struct Goal {
+    objective: String,
+    status: &'static str,
+    note: Option<String>,
 }
 
 fn type_extensions(kind: &str) -> Vec<String> {
@@ -225,8 +234,51 @@ fn text_param(p: &Value, keys: &[&str]) -> String {
 }
 
 impl Executor {
+    /// Sets a goal without the model asking for it (marathon mode), unless one is already active.
+    pub fn set_auto_goal(&self, objective: String) {
+        let mut goal = self.goal.lock().unwrap_or_else(|e| e.into_inner());
+        if goal.as_ref().map(|g| g.status == "active").unwrap_or(false) {
+            return;
+        }
+        *goal = Some(Goal { objective, status: "active", note: None });
+    }
+
+    /// The goal while it is active (complete, blocked and paused ones no longer keep the agent going).
+    pub fn active_goal(&self) -> Option<String> {
+        self.goal.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|g| g.status == "active").map(|g| g.objective.clone())
+    }
+
+    fn goal_tool(&self, p: &Value) -> ToolResult {
+        let mut goal = self.goal.lock().unwrap_or_else(|e| e.into_inner());
+        match p["action"].as_str().unwrap_or("") {
+            "set" => {
+                let objective = p["objective"].as_str().unwrap_or("").trim().to_string();
+                if objective.is_empty() {
+                    return ToolResult::fail("objective is required.".to_string());
+                }
+                *goal = Some(Goal { objective: objective.clone(), status: "active", note: None });
+                ToolResult::ok(format!("Goal set: {objective}\nKeep working until it is met and verified, then call goal with action \"complete\". If you need something only the user can give, call it with \"blocked\"."))
+            }
+            "get" => ToolResult::ok(match goal.as_ref() {
+                Some(g) => format!("Goal ({}): {}{}", g.status, g.objective, g.note.as_ref().map(|n| format!("\nNote: {n}")).unwrap_or_default()),
+                None => "No goal is set.".to_string(),
+            }),
+            action @ ("complete" | "blocked" | "pause") => {
+                let Some(current) = goal.as_mut() else { return ToolResult::fail("No goal is set.".to_string()) };
+                let reason = p["reason"].as_str().map(str::trim).filter(|r| !r.is_empty());
+                if action == "complete" && reason.is_none() {
+                    return ToolResult::fail("reason is required to complete a goal: state what you ran or checked (a test, build, command output) and what it showed. If you have not verified it yet, verify first.".to_string());
+                }
+                current.status = match action { "complete" => "complete", "blocked" => "blocked", _ => "paused" };
+                current.note = p["reason"].as_str().map(str::to_string);
+                ToolResult::ok(format!("Goal marked {}.", current.status))
+            }
+            _ => ToolResult::fail("action must be set, get, complete, blocked or pause.".to_string()),
+        }
+    }
+
     pub fn new(root: PathBuf, options: ExecOptions) -> Self {
-        Self { root, files: FileService::default(), options, read_state: Mutex::new(HashMap::new()), todos: Mutex::new(Vec::new()), settings: Mutex::new(Value::Null) }
+        Self { root, files: FileService::default(), options, read_state: Mutex::new(HashMap::new()), todos: Mutex::new(Vec::new()), settings: Mutex::new(Value::Null), goal: Mutex::new(None) }
     }
 
     /// The settings the tools read (the web search engine).
@@ -321,6 +373,7 @@ impl Executor {
             "web_fetch" => self.web_fetch(p, cancel).await,
             "web_search" => self.web_search(p, cancel).await,
             "todo_write" => self.todo_write(&p["todos"]),
+            "goal" => self.goal_tool(p),
             "delete_file" => self.delete_file(&text_param(p, &["file_path", "path"])),
             other => ToolResult::fail(format!("Unknown tool: {other}")),
         }
