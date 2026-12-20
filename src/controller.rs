@@ -38,6 +38,10 @@ pub struct AppContext {
     pub hide: Box<dyn Fn(&str) + Send + Sync>,
     /// Whether a project was taken off the sidebar list.
     pub hidden: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Whether the agent is working in a project (any project of the server, not only this controller's).
+    pub working: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Sends every open page the project list again (a project started or stopped working).
+    pub refresh_projects: Box<dyn Fn() + Send + Sync>,
     /// Makes a conversation the active one of another project, for the page that opens it next.
     pub open_conversation: Box<dyn Fn(&str, &str) + Send + Sync>,
     /// How the skills catalog is reached (tests replace it).
@@ -157,6 +161,11 @@ impl Controller {
 
     pub fn is_working(&self) -> bool {
         !self.inner.runs.lock().unwrap().is_empty()
+    }
+
+    /// Sends this controller's pages the project list again (what is working changed in some project).
+    pub fn refresh_projects(&self) {
+        self.inner.emit(self.inner.projects_message());
     }
 
     pub fn root(&self) -> &Path {
@@ -413,7 +422,7 @@ impl Inner {
 
     fn projects_message(&self) -> Value {
         let working = !self.runs.lock().unwrap().is_empty();
-        let projects: Vec<Value> = (self.ctx.projects)().into_iter().filter(|(name, _)| *name == self.name || !(self.ctx.hidden)(name)).map(|(name, path)| json!({ "name": name, "path": path.to_string_lossy(), "active": name == self.name, "working": name == self.name && working })).collect();
+        let projects: Vec<Value> = (self.ctx.projects)().into_iter().filter(|(name, _)| *name == self.name || !(self.ctx.hidden)(name)).map(|(name, path)| json!({ "name": name, "path": path.to_string_lossy(), "active": name == self.name, "working": if name == self.name { working } else { (self.ctx.working)(&name) } })).collect();
         json!({ "type": "projects", "projects": projects })
     }
 
@@ -606,6 +615,7 @@ impl Inner {
         self.persist();
         self.emit(self.work_message());
         self.emit(json!({ "type": "agent-status", "status": "thinking" }));
+        (self.ctx.refresh_projects)();
         self.emit(self.list_message());
         self.emit(self.context_info());
 
@@ -653,6 +663,7 @@ impl Inner {
         self.emit(json!({ "type": "conversation-work", "conversationId": conversation, "messageIndex": -1, "active": false }));
         self.emit(self.context_info());
         self.emit(json!({ "type": "background-tasks", "shells": self.ctx.shells.list() }));
+        (self.ctx.refresh_projects)();
         self.emit(self.projects_message());
     }
 
@@ -1276,6 +1287,12 @@ impl Host for RunHost {
         }
     }
 
+    fn goal(&self, goal: Option<&str>) {
+        if self.visible() {
+            self.inner.emit(json!({ "type": "goal", "goal": goal }));
+        }
+    }
+
     fn tool_progress(&self, progress: Option<Value>) {
         if self.visible() {
             self.inner.emit(match progress {
@@ -1404,10 +1421,12 @@ mod tests {
             state,
             config: Arc::new(config),
             shells: BackgroundShells::default(),
-            projects: Box::new(move || vec![("demo".to_string(), projects_root.join("demo"))]),
+            projects: Box::new(move || vec![("demo".to_string(), projects_root.join("demo")), ("other".to_string(), projects_root.join("other"))]),
             trusted: Box::new(|_| true),
             hide: Box::new(|_| {}),
             hidden: Box::new(|_| false),
+            working: Box::new(|name| name == "other"),
+            refresh_projects: Box::new(|| {}),
             open_conversation: Box::new(|_, _| {}),
             store_options: store,
         });
@@ -2065,5 +2084,18 @@ mod tests {
             extra.push(e);
         }
         assert!(!extra.iter().any(|e| e["__srv"]["type"] == "navigate"), "{extra:?}");
+    }
+
+    #[tokio::test]
+    async fn the_project_list_says_which_other_project_works() {
+        let r = rig("working-dot", "http://127.0.0.1:9/v1");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx).await;
+        let got = drain(&mut rx).await;
+        let projects = got.iter().find(|m| m["type"] == "projects").unwrap()["projects"].clone();
+        assert_eq!(projects[0]["name"], "demo");
+        assert_eq!(projects[0]["working"], false);
+        let other = projects.as_array().unwrap().iter().find(|p| p["name"] == "other").expect("the other project is listed");
+        assert_eq!(other["working"], true, "{projects}");
     }
 }

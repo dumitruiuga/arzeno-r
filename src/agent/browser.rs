@@ -262,6 +262,16 @@ fn script(name: &str, target: Option<&Target>, replacements: &[(&str, String)]) 
     text
 }
 
+/// The glowing frame and the animations can be turned off with ARZENO_BROWSER_NO_FX=1.
+fn effects_on() -> bool {
+    std::env::var("ARZENO_BROWSER_NO_FX").map(|v| v.is_empty() || v == "0").unwrap_or(true)
+}
+
+/// "Click", "Double-click" or "Right-click", for the caption of the animation.
+fn click_word(double: bool, button: &str) -> &'static str {
+    if double { "Double-click" } else if button == "right" { "Right-click" } else { "Click" }
+}
+
 fn shorten(text: &str, max: usize) -> String {
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.chars().count() > max { format!("{}…", clean.chars().take(max - 1).collect::<String>()) } else { clean }
@@ -449,6 +459,11 @@ impl BrowserSession {
         for method in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
             let _ = connection.send(method, json!({}), Some(&session), Duration::from_secs(30)).await;
         }
+        if effects_on() {
+            // The "Arzeno controls this tab" frame: on the current page now, and on every page this tab loads later.
+            let _ = connection.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": scripts()["frame_boot"] }), Some(&session), Duration::from_secs(30)).await;
+            let _ = connection.send("Runtime.evaluate", json!({ "expression": scripts()["frame"] }), Some(&session), Duration::from_secs(30)).await;
+        }
         Ok(session)
     }
 
@@ -499,6 +514,21 @@ impl BrowserSession {
 
     fn with_tab<R>(&self, target_id: &str, f: impl FnOnce(&mut Tab) -> R) -> Option<R> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).tabs.iter_mut().find(|t| t.target_id == target_id).map(f)
+    }
+
+    // ----- What the user watching sees -----
+
+    /// Animates an action in the page (cursor, click pulse, frame, caption), then gives the cursor a moment to arrive
+    /// before the real input event. Never fails the action.
+    async fn fx(&self, effect: Value, settle_ms: u64) {
+        if !effects_on() {
+            return;
+        }
+        let source = scripts()["fx"].replace("__EFFECT__", &effect.to_string());
+        let _ = self.evaluate(&source, false, false).await;
+        if settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        }
     }
 
     // ----- Page access -----
@@ -583,6 +613,7 @@ impl BrowserSession {
         } else {
             self.navigate(&target).await?;
         }
+        self.fx(json!({ "kind": "info", "label": format!("Arzeno opened {}", target.trim_start_matches("https://").trim_start_matches("http://")) }), 0).await;
         self.page_summary().await
     }
 
@@ -678,9 +709,11 @@ impl BrowserSession {
     pub async fn click(&self, target: &Target, double: bool, button: &str) -> Result<String, String> {
         let point = self.locate(target).await?;
         let (x, y) = (point["x"].as_f64().unwrap_or(0.0), point["y"].as_f64().unwrap_or(0.0));
-        self.click_point(x, y, double, button).await?;
         let tag = point["tag"].as_str().unwrap_or("element");
         let label = point["label"].as_str().filter(|l| !l.is_empty()).map(|l| format!(" \"{l}\"")).unwrap_or_default();
+        let caption = format!("{} {tag}{}", click_word(double, button), if label.is_empty() { String::new() } else { format!(" {}", shorten(label.trim(), 48)) });
+        self.fx(json!({ "kind": "click", "x": x, "y": y, "label": caption }), 320).await;
+        self.click_point(x, y, double, button).await?;
         Ok(format!("Clicked {tag}{label}.\n\n{}", self.page_summary().await?))
     }
 
@@ -698,6 +731,7 @@ impl BrowserSession {
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "an element".into());
+        self.fx(json!({ "kind": "click", "x": cx, "y": cy, "label": format!("{} {}", click_word(double, button), shorten(&hit, 48)) }), 320).await;
         self.click_point(cx, cy, double, button).await?;
         Ok(format!("Clicked {hit} at ({}, {}).\n\n{}", x.round(), y.round(), self.page_summary().await?))
     }
@@ -710,6 +744,7 @@ impl BrowserSession {
             }
             None => self.to_css(x, y).await?,
         };
+        self.fx(json!({ "kind": "move", "x": px, "y": py, "label": "Hover" }), 300).await;
         self.mouse("mouseMoved", px, py, json!({})).await?;
         tokio::time::sleep(Duration::from_millis(400)).await;
         Ok(format!("Hovering {}. Take a snapshot or screenshot to see what appeared.", target.map(Target::describe).unwrap_or_else(|| format!("({x}, {y})"))))
@@ -718,12 +753,14 @@ impl BrowserSession {
     pub async fn drag(&self, from: (f64, f64), to: (f64, f64)) -> Result<String, String> {
         let (sx, sy) = self.to_css(from.0, from.1).await?;
         let (ex, ey) = self.to_css(to.0, to.1).await?;
+        self.fx(json!({ "kind": "move", "x": sx, "y": sy, "label": "Drag" }), 300).await;
         self.mouse("mouseMoved", sx, sy, json!({})).await?;
         self.mouse("mousePressed", sx, sy, json!({ "button": "left", "clickCount": 1 })).await?;
         for step in 1..=8 {
             let f = step as f64 / 8.0;
             self.mouse("mouseMoved", sx + (ex - sx) * f, sy + (ey - sy) * f, json!({ "button": "left", "buttons": 1 })).await?;
         }
+        self.fx(json!({ "kind": "move", "x": ex, "y": ey, "label": "" }), 0).await;
         self.mouse("mouseReleased", ex, ey, json!({ "button": "left", "clickCount": 1 })).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
         Ok(format!("Dragged from ({}, {}) to ({}, {}).", from.0, from.1, to.0, to.1))
@@ -737,6 +774,7 @@ impl BrowserSession {
             "up" => (0.0, -amount),
             _ => (0.0, amount),
         };
+        self.fx(json!({ "kind": "scroll", "x": px, "y": py, "label": format!("Scroll {direction}") }), 200).await;
         self.mouse("mouseWheel", px, py, json!({ "deltaX": dx, "deltaY": dy })).await?;
         tokio::time::sleep(Duration::from_millis(350)).await;
         Ok(format!("Scrolled {direction} at ({x}, {y})."))
@@ -779,17 +817,23 @@ impl BrowserSession {
     }
 
     pub async fn press(&self, key: &str) -> Result<String, String> {
+        self.fx(json!({ "kind": "key", "label": format!("Press {key}") }), 0).await;
         self.wait_for_load(async { self.press_key(key).await.map(|_| Value::Null) }, Duration::from_secs(5)).await?;
         Ok(format!("Pressed {key}."))
     }
 
     pub async fn type_text(&self, target: Option<&Target>, text: &str, clear: bool, submit: bool) -> Result<String, String> {
+        let typed = format!("Type \"{}\"{}", shorten(text, 40), if submit { " ⏎" } else { "" });
         if let Some(target) = target {
-            self.locate(target).await?;
+            let point = self.locate(target).await?;
+            self.fx(json!({ "kind": "type", "x": point["x"], "y": point["y"], "rect": point, "label": typed }), 260).await;
             let focused = self.evaluate(&script("focus", Some(target), &[("__CLEAR__", clear.to_string())]), false, false).await?;
             if focused["found"] != json!(true) {
                 return Err(format!("No element matches {}. Take a snapshot to see the current elements.", target.describe()));
             }
+        }
+        if target.is_none() {
+            self.fx(json!({ "kind": "type", "label": typed }), 0).await;
         }
         let (connection, _, session) = self.active().await?;
         connection.send("Input.insertText", json!({ "text": text }), Some(&session), Duration::from_secs(30)).await?;
@@ -851,6 +895,9 @@ impl BrowserSession {
     }
 
     pub async fn select(&self, target: &Target, option: &str) -> Result<String, String> {
+        if let Ok(point) = self.locate(target).await {
+            self.fx(json!({ "kind": "type", "x": point["x"], "y": point["y"], "rect": point, "label": format!("Select \"{}\"", shorten(option, 40)) }), 260).await;
+        }
         let result = self.evaluate(&script("select", Some(target), &[("\"__OPTION__\"", json!(option).to_string())]), false, false).await?;
         if result["found"] != json!(true) {
             return Err(format!("No element matches {}.", target.describe()));
@@ -867,6 +914,7 @@ impl BrowserSession {
             return Ok(format!("Scrolled {} into view.", target.describe()));
         }
         let distance = amount.filter(|a| *a > 0.0).unwrap_or(0.0);
+        self.fx(json!({ "kind": "scroll", "label": format!("Scroll {direction}") }), 0).await;
         let position = self
             .evaluate(&format!("(() => {{ window.scrollBy(0, {}({distance} || innerHeight * 0.85)); return {{ y: Math.round(scrollY), height: document.documentElement.scrollHeight, viewport: innerHeight }}; }})()", if direction == "up" { "-" } else { "" }), false, false)
             .await?;
@@ -909,6 +957,17 @@ impl BrowserSession {
     /// A screenshot of the visible page (optionally with the [N] refs drawn on the elements), the whole page, one element,
     /// or a zoomed region of the last screenshot: (data URL, description).
     pub async fn screenshot(&self, full_page: bool, target: Option<&Target>, marks: bool, region: Option<[f64; 4]>) -> Result<(String, String), String> {
+        let _ = self.evaluate(&scripts()["hide_frame"], false, false).await;
+        let outcome = self.capture(full_page, target, marks, region).await;
+        if effects_on() {
+            let _ = self.evaluate(&scripts()["frame"], false, false).await;
+        }
+        outcome
+    }
+
+    async fn capture(&self, full_page: bool, target: Option<&Target>, marks: bool, region: Option<[f64; 4]>) -> Result<(String, String), String> {
+        // The model sees the page as it is, without the animations shown to the user.
+        let _ = self.evaluate(&scripts()["clear_fx"], false, false).await;
         let (connection, tab_id, session) = self.active().await?;
         let title = self.with_tab(&tab_id, |t| if t.title.is_empty() { t.url.clone() } else { t.title.clone() }).unwrap_or_default();
         let capture = |params: Value| {
@@ -1586,6 +1645,30 @@ pub(crate) mod tests {
         assert!(click.success, "{:?}", click.error);
         assert_eq!(run_action(&browser, &json!({ "action": "evaluate", "script": "document.title" }), &[]).await.output, "after alert", "the alert was accepted and the script went on");
         assert!(run_action(&browser, &json!({ "action": "console" }), &[]).await.output.contains("[dialog] alert: careful"));
+        browser.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_page_shows_that_the_agent_controls_it_and_what_it_does() {
+        let Some(browser) = headless_session("fx") else { return };
+        let page = "data:text/html,<input id=i><button id=b>go</button>";
+        assert!(run_action(&browser, &json!({ "action": "open", "url": page }), &[]).await.success);
+        let probe = |expression: &'static str| {
+            let browser = browser.clone();
+            async move { run_action(&browser, &json!({ "action": "evaluate", "script": expression }), &[]).await.output }
+        };
+        // The frame and its badge are on the page the agent opened.
+        assert_eq!(probe("document.getElementById('__arzeno_frame') ? document.getElementById('__arzeno_frame').innerText : 'none'").await, "Arzeno controls this tab");
+        // A click moves the Arzeno cursor there and captions the action.
+        assert!(run_action(&browser, &json!({ "action": "click", "selector": "#b" }), &[]).await.success);
+        assert_eq!(probe("document.getElementById('__arzeno_cursor') ? 'cursor' : 'none'").await, "cursor");
+        assert!(probe("document.getElementById('__arzeno_fx').innerText").await.contains("Click button \"go\""));
+        assert!(run_action(&browser, &json!({ "action": "type", "selector": "#i", "text": "hola" }), &[]).await.success);
+        assert!(probe("document.getElementById('__arzeno_fx').innerText").await.contains("Type \"hola\""));
+        // A screenshot is taken without them (the model sees the page as it is) and they are back right after.
+        let shot = run_action(&browser, &json!({ "action": "screenshot" }), &[]).await;
+        assert!(shot.success, "{:?}", shot.error);
+        assert_eq!(probe("document.getElementById('__arzeno_frame').style.visibility").await, "visible");
         browser.close().await;
     }
 }
