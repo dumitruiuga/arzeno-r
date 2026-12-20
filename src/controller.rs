@@ -389,14 +389,21 @@ impl Inner {
     }
 
     fn context_info(&self) -> Value {
-        let (settings, messages, mode) = {
+        let (settings, messages, mode, history) = {
             let st = self.st.lock().unwrap();
             let messages = st.conversations.iter().find(|c| c["id"] == st.active.as_str()).map(|c| c["messages"].to_string()).unwrap_or_default();
-            (st.settings.clone(), messages, st.mode.clone())
+            // The agent's own history is what the model actually receives (compaction rewrites it); the visible
+            // messages are only a fallback for a conversation whose agent was not built yet.
+            let history = self.agents.lock().unwrap().get(&st.active).and_then(|a| a.try_lock().ok()).map(|a| a.history().iter().map(|m| m.to_string()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            (st.settings.clone(), messages, st.mode.clone(), history)
         };
         let tools = crate::agent::tools_for_mode(&mode, true);
         let window = context_window(&settings);
-        let (messages_tokens, tool_tokens, system_tokens) = (estimate_tokens(&messages), estimate_tokens(&Value::Array(tools).to_string()), 2500);
+        let (messages_tokens, tool_tokens, system_tokens) = if history.is_empty() {
+            (estimate_tokens(&messages), estimate_tokens(&Value::Array(tools).to_string()), 2500)
+        } else {
+            (estimate_tokens(&history), estimate_tokens(&Value::Array(tools).to_string()), 2500)
+        };
         json!({ "type": "context-info", "usedTokens": messages_tokens + tool_tokens + system_tokens, "maxTokens": window, "reservedTokens": output_token_budget(window), "messagesTokens": messages_tokens, "toolTokens": tool_tokens, "systemTokens": system_tokens })
     }
 
@@ -1343,6 +1350,12 @@ impl Host for RunHost {
     fn metrics(&self, metrics: &Value) {
         if self.visible() {
             self.inner.emit(json!({ "type": "generation-metrics", "metrics": metrics }));
+        }
+    }
+
+    fn context_dirty(&self) {
+        if self.visible() {
+            self.inner.emit(self.inner.context_info());
         }
     }
 

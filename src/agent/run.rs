@@ -208,6 +208,8 @@ pub trait Host: Send + Sync {
     fn error(&self, message: &str);
     fn metrics(&self, metrics: &Value);
     fn mode_changed(&self, mode: &str);
+    /// The conversation changed (a message was added, the context was compacted): whoever shows it must refresh its token counts.
+    fn context_dirty(&self) {}
     /// The active goal (marathon mode or the goal tool), or none once it ends or is complete.
     fn goal(&self, _goal: Option<&str>) {}
     async fn approve(&self, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval;
@@ -571,14 +573,18 @@ impl Agent {
             let output_budget = output_token_budget(window);
             let tool_tokens = if forcing { 0 } else { estimate_tokens(&Value::Array(tools.clone()).to_string()) };
             let allowance = ((window as f64 * threshold) as u64).saturating_sub(estimate_tokens(&system) + tool_tokens + output_budget);
-            if compaction_enabled(&self.settings) {
+            // Compaction rewrites messages already sent to the model, which invalidates its prefix cache: it runs only
+            // when the server refused the request as too long (overflow), never on a round that fits.
+            if overflow_rounds > 0 && compaction_enabled(&self.settings) {
                 if let Some(note) = self.compact(allowance.max(2000)) {
                     host.thinking(&note, false);
+                    host.context_dirty();
                 }
             }
             if overflow_rounds > 0 {
                 if let Some(note) = self.cut_oversized(allowance.max(1500)) {
                     host.thinking(&note, false);
+                    host.context_dirty();
                 }
             }
 
@@ -1204,6 +1210,9 @@ impl Host for SubagentHost<'_> {
     }
     fn metrics(&self, _: &Value) {}
     fn mode_changed(&self, _: &str) {}
+    fn context_dirty(&self) {
+        self.parent.context_dirty();
+    }
     async fn approve(&self, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval {
         self.parent.approve(tool, parameters, meta).await
     }
@@ -1775,6 +1784,43 @@ pub(crate) mod tests {
         let messages = body["messages"].as_array().unwrap();
         assert!(messages.iter().any(|m| m["role"] == "tool" && !m["content"].as_str().unwrap().starts_with(CLEARED_MARKER)), "an old tool result stayed whole");
         assert!(!host.lines().iter().any(|l| l.contains("Context compacted")), "{:?}", host.lines());
+    }
+
+    #[tokio::test]
+    async fn compaction_does_not_rewrite_history_on_a_round_that_fits() {
+        // A history far over the allowance, but the server accepts every request: compaction must not run, because
+        // rewriting already-sent messages invalidates the model's prefix cache.
+        let (base, seen) = fake_server(vec![text_reply("done")]).await;
+        let (mut agent, _) = agent_for(&base, "compaction-cache");
+        for i in 0..20 {
+            agent.history.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }));
+            agent.history.push(json!({ "role": "tool", "tool_call_id": format!("c{i}"), "content": "x".repeat(4000) }));
+        }
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        assert!(agent.history.iter().all(|m| m["role"] != "tool" || !m["content"].as_str().unwrap_or("").starts_with(CLEARED_MARKER)), "no tool result was rewritten");
+        assert!(!host.lines().iter().any(|l| l.contains("Context compacted")), "{:?}", host.lines());
+        let body = seen.lock().unwrap()[0].clone();
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["role"] == "tool" && !m["content"].as_str().unwrap().starts_with(CLEARED_MARKER)), "an old tool result stayed whole");
+    }
+
+    #[tokio::test]
+    async fn compaction_runs_when_the_server_refused_the_request_as_too_long() {
+        // The first request is refused as too long; the retry must compact before sending again.
+        let (base, seen) = fake_server(vec![
+            (413, "prompt is too long: 115485 tokens exceeds the 95232-token context window".into()),
+            text_reply("done"),
+        ]).await;
+        let (mut agent, _) = agent_for(&base, "compaction-overflow");
+        for i in 0..20 {
+            agent.history.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }));
+            agent.history.push(json!({ "role": "tool", "tool_call_id": format!("c{i}"), "content": "x".repeat(4000) }));
+        }
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        assert!(host.lines().iter().any(|l| l.contains("Context compacted")), "{:?}", host.lines());
+        assert!(seen.lock().unwrap().len() >= 2, "the request was sent again");
     }
 
     #[test]
