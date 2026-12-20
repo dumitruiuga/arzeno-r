@@ -153,6 +153,12 @@ export interface AppSettings {
   /** When true, maxIterations is raised to the marathon cap so long jobs run to completion. */
   marathonMode?: boolean;
   maxContextK: number;
+  /** Whether compaction runs during a request (default on). */
+  contextCompactionEnabled?: boolean;
+  /** What compaction does when the context fills up: 'clear' only clears old tool results, 'drop' also removes older messages. */
+  contextCompactionStrategy?: 'clear' | 'drop';
+  /** How many of the newest messages stay untouched while older ones are compacted (default 8). */
+  keepRecentMessages?: number;
   contextCompactionThreshold: number;
   autoApplyEdits: boolean;
   timeoutSeconds: number;
@@ -231,6 +237,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxIterations: 160,
   marathonMode: false,
   maxContextK: 120,
+  contextCompactionEnabled: true,
+  contextCompactionStrategy: 'clear',
+  keepRecentMessages: 8,
   contextCompactionThreshold: 0.75,
   autoApplyEdits: false,
   timeoutSeconds: 180,

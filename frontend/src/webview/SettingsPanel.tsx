@@ -836,6 +836,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
           />
         </label>
 
+        <label className="text-xs flex items-center space-x-2 cursor-pointer">
+          <input type="checkbox" checked={settings.contextCompactionEnabled !== false} onChange={(e) => setSettings((prev) => ({ ...prev, contextCompactionEnabled: e.target.checked }))} />
+          {t('settings.compactContextEnabled')}
+        </label>
+        <small className="setting-hint setting-hint-block">{t('settings.compactContextEnabledHint')}</small>
+
+        <label className="text-xs block">
+          {t('settings.compactContextStrategy')}
+          <select className="settings-field" value={settings.contextCompactionStrategy || 'clear'} onChange={(e) => setSettings((prev) => ({ ...prev, contextCompactionStrategy: e.target.value as 'clear' | 'drop' }))}>
+            <option value="clear">{t('settings.strategyClear')}</option>
+            <option value="drop">{t('settings.strategyDrop')}</option>
+          </select>
+          <small className="setting-hint setting-hint-block">{t('settings.compactContextStrategyHint')}</small>
+        </label>
+
+        <label className="text-xs block">
+          {t('settings.keepRecentMessages')}
+          <input type="number" className="settings-field" min="2" max="64" value={settings.keepRecentMessages ?? 8} onChange={(e) => setSettings((prev) => ({ ...prev, keepRecentMessages: Math.min(64, Math.max(2, parseInt(e.target.value, 10) || 8)) }))} />
+          <small className="setting-hint setting-hint-block">{t('settings.keepRecentMessagesHint')}</small>
+        </label>
+
         <label className="text-xs block">
           {t('settings.compactContext')}
           <input

@@ -15,7 +15,7 @@ use super::prompt::{build_system_prompt, PromptContext};
 use super::shell::{assess_command, cap_output, describe_shell, Decision};
 use super::{approval_scope, describe_call, is_read_only_mode, is_read_only_tool, resolve_subagent_type, subagent_label, subagent_tools, tools_for_mode, validate_tool_call, SubagentType};
 use crate::provider::{complete, estimate_tokens, ChatRequest, Completion, Delta, ProviderError, ToolCall};
-use crate::settings::{active_provider, context_window, file_part_lines, output_token_budget};
+use crate::settings::{active_provider, cap_tool_round, compaction_enabled, compaction_strategy, compact_tool_output, context_window, file_part_lines, keep_recent_messages, output_token_budget, spill_threshold_chars};
 
 pub const MAX_IDENTICAL_CALLS: u32 = 10;
 pub const MAX_IDENTICAL_SHELL_CALLS: u32 = 4;
@@ -32,8 +32,149 @@ pub const SUBAGENT_MAX_STEPS: usize = 60;
 const MAX_REPEATED_RESULT_CHARS: usize = 6000;
 const TOOL_RESULT_CHAR_LIMIT: usize = 100_000;
 pub const CLEARED_MARKER: &str = "[Cleared to save context]";
-const KEEP_RECENT_MESSAGES: usize = 8;
 const CLEARED_GIST_CHARS: usize = 120;
+
+/// Tools whose output is terminal text, where colour codes, progress redraws and repeated lines carry no information.
+const COMPACTED_TOOLS: [&str; 3] = ["run_terminal", "shell_output", "terminal"];
+/// Tools that page their own output (read_file) or whose output is the file itself: never spilled.
+const NEVER_SPILLED: [&str; 4] = ["read_file", "todo_write", "ask_user", "exit_plan_mode"];
+
+/// The head and tail a spilled result keeps in the conversation, and the middle it points to in its file.
+const SPILL_HEAD_CHARS: usize = 12_000;
+const SPILL_TAIL_CHARS: usize = 6_000;
+
+/// Cleans terminal output before it enters the conversation: removes ANSI colour codes, keeps only the final state of
+/// lines redrawn with a carriage return (progress bars), strips trailing spaces, collapses runs of blank lines and
+/// runs of identical lines. Nothing but noise is removed, and it runs before the result is added to the history, so
+/// messages already sent never change and a local server's prefix cache stays valid.
+pub fn compact_tool_output_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            // A CSI sequence: ends at a final byte (@-~).
+            Some('[') => {
+                chars.next();
+                while let Some(next) = chars.peek().copied() {
+                    chars.next();
+                    if ('@'..='~').contains(&next) || next == '~' {
+                        break;
+                    }
+                }
+            }
+            // An OSC sequence: ends at BEL or ST.
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.peek().copied() {
+                    chars.next();
+                    if next == '\u{07}' || next == '\x1b' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut lines: Vec<String> = out
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|line| {
+            let redrawn: Vec<&str> = line.split('\r').filter(|s| !s.is_empty()).collect();
+            let last = redrawn.last().copied().unwrap_or("");
+            last.trim_end_matches([' ', '\t']).to_string()
+        })
+        .collect();
+    let mut cleaned: Vec<String> = Vec::new();
+    let mut blank = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].is_empty() {
+            blank += 1;
+            if blank <= 1 {
+                cleaned.push(String::new());
+            }
+            i += 1;
+            continue;
+        }
+        blank = 0;
+        let mut j = i + 1;
+        while j < lines.len() && lines[j] == lines[i] {
+            j += 1;
+        }
+        let count = j - i;
+        if count >= 3 {
+            cleaned.push(lines[i].clone());
+            cleaned.push(format!("[previous line repeated {} more times]", count - 1));
+        } else {
+            for k in i..j {
+                cleaned.push(lines[k].clone());
+            }
+        }
+        i = j;
+    }
+    cleaned.join("\n")
+}
+
+/// A tool result longer than the threshold is saved in full under the agent's temp folder, and the model gets its
+/// start and end plus the file's path: it can read exactly the part it needs with read_file (offset/limit) or grep
+/// instead of losing the middle, and the conversation does not carry tens of thousands of characters it may never need.
+pub fn spill_large_output(tool: &str, text: &str, threshold: i64, temp_root: Option<&std::path::Path>) -> (String, Option<String>) {
+    let chars = text.chars().count();
+    if threshold <= 0 || chars as i64 <= threshold || NEVER_SPILLED.contains(&tool) {
+        return (text.to_string(), None);
+    }
+    let safe_tool = tool.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "_").chars().take(40).collect::<String>();
+    let safe_tool = if safe_tool.is_empty() { "tool".to_string() } else { safe_tool };
+    let file = temp_root.map(|root| root.join("spill").join(format!("{}-{safe_tool}-{}.txt", crate::server::auth::now_ms(), crate::server::auth::random_token(3))));
+    let saved = match &file {
+        Some(path) => std::fs::create_dir_all(path.parent().unwrap_or(&std::env::temp_dir())).and_then(|_| std::fs::write(path, text)).is_ok(),
+        None => false,
+    };
+    if !saved {
+        // No place to save it: fall back to cutting the middle, as before.
+        let all = text.chars().collect::<Vec<_>>();
+        let head: String = all.iter().take(SPILL_HEAD_CHARS).collect();
+        let tail: String = all[all.len().saturating_sub(SPILL_TAIL_CHARS)..].iter().collect();
+        return (format!("{head}\n\n... [{} characters cut] ...\n\n{tail}", chars.saturating_sub(SPILL_HEAD_CHARS + SPILL_TAIL_CHARS)), None);
+    }
+    let path = file.unwrap();
+    let lines = text.lines().count();
+    let head: String = text.chars().take(SPILL_HEAD_CHARS).collect();
+    let tail: String = text.chars().collect::<Vec<_>>()[chars.saturating_sub(SPILL_TAIL_CHARS)..].iter().collect();
+    (format!(
+        "{head}\n\n... [{} characters in the middle not shown] ...\n\n{tail}\n\n[Output too long: {chars} characters, {lines} lines. The full output is saved in {}. Read the part you need with read_file (file_path, offset, limit) or search it with grep; do not run the command again just to see more.]",
+        chars.saturating_sub(SPILL_HEAD_CHARS + SPILL_TAIL_CHARS),
+        path.display()
+    ), Some(path.to_string_lossy().into_owned()))
+}
+
+/// Which results of this round do not fit what is left of the context window. Ten parallel file reads would
+/// otherwise add more than the window holds, forcing a compaction, after which the same files are read again.
+/// Results are never cut: the first ones are kept whole, and the rest are deferred (the model asks again).
+pub fn deferred_result_ids(contents: &[(String, String)], read_only: &HashSet<String>, round_cap_tokens: Option<u64>) -> HashSet<String> {
+    let mut deferred = HashSet::new();
+    let Some(round_cap_tokens) = round_cap_tokens else { return deferred };
+    let mut remaining = round_cap_tokens * 4;
+    let mut kept = 0usize;
+    for (id, text) in contents {
+        if kept > 0 && text.chars().count() as u64 > remaining && read_only.contains(id) {
+            deferred.insert(id.clone());
+            continue;
+        }
+        remaining -= text.chars().count() as u64;
+        kept += 1;
+    }
+    deferred
+}
+
+/// The temp folder the agent's processes write in (its scratchpad): TMPDIR when set, else the system temp.
+fn agent_temp_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("TMPDIR").map(std::path::PathBuf::from).or_else(|| std::env::temp_dir().into())
+}
 
 /// What the approval card shows and what "allow for this session" covers.
 #[derive(Debug, Clone, Default)]
@@ -242,14 +383,16 @@ impl Agent {
     }
 
     /// Clears the tool results older than the last few messages, then drops the oldest steps while over budget.
-    /// Returns what was done, for the thinking note.
+    /// Returns what was done, for the thinking note. The strategy (settings) decides whether old messages are dropped:
+    /// "clear" only clears old tool results, "drop" also removes them.
     pub fn compact(&mut self, budget_tokens: u64) -> Option<String> {
         let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
         if total(&self.history) <= budget_tokens {
             return None;
         }
+        let keep = keep_recent_messages(&self.settings);
         let mut cleared = 0;
-        let keep_from = self.history.len().saturating_sub(KEEP_RECENT_MESSAGES);
+        let keep_from = self.history.len().saturating_sub(keep);
         for message in self.history[..keep_from].iter_mut() {
             if message["role"] == "tool" && !message["content"].as_str().unwrap_or("").starts_with(CLEARED_MARKER) {
                 let gist: String = message["content"].as_str().unwrap_or("").chars().take(CLEARED_GIST_CHARS).collect();
@@ -258,13 +401,15 @@ impl Agent {
             }
         }
         let mut dropped = 0;
-        while total(&self.history) > budget_tokens && self.history.len() > KEEP_RECENT_MESSAGES + 1 {
-            let removed = self.history.remove(1);
-            dropped += 1;
-            if removed["tool_calls"].is_array() {
-                while self.history.get(1).map(|m| m["role"] == "tool").unwrap_or(false) {
-                    self.history.remove(1);
-                    dropped += 1;
+        if compaction_strategy(&self.settings) == "drop" {
+            while total(&self.history) > budget_tokens && self.history.len() > keep + 1 {
+                let removed = self.history.remove(1);
+                dropped += 1;
+                if removed["tool_calls"].is_array() {
+                    while self.history.get(1).map(|m| m["role"] == "tool").unwrap_or(false) {
+                        self.history.remove(1);
+                        dropped += 1;
+                    }
                 }
             }
         }
@@ -338,8 +483,10 @@ impl Agent {
             let output_budget = output_token_budget(window);
             let tool_tokens = if forcing { 0 } else { estimate_tokens(&Value::Array(tools.clone()).to_string()) };
             let allowance = ((window as f64 * threshold) as u64).saturating_sub(estimate_tokens(&system) + tool_tokens + output_budget);
-            if let Some(note) = self.compact(allowance.max(2000)) {
-                host.thinking(&note, false);
+            if compaction_enabled(&self.settings) {
+                if let Some(note) = self.compact(allowance.max(2000)) {
+                    host.thinking(&note, false);
+                }
             }
 
             let mut messages = vec![json!({ "role": "system", "content": system })];
@@ -437,6 +584,8 @@ impl Agent {
             let mut mode_switch: Option<String> = None;
             let mut round_images: Vec<(String, String)> = Vec::new();
             let mut pending: std::collections::VecDeque<ToolCall> = calls.into();
+            // What one round of tool results may add to the context (tokens): room left before the window is really full.
+            let round_cap = if cap_tool_round(&self.settings) { Some(allowance.max(2000)) } else { None };
             while let Some(first) = pending.pop_front() {
                 let mut group = vec![first];
                 if Self::is_explore_task(&group[0], &mode) {
@@ -451,6 +600,9 @@ impl Agent {
                     continue;
                 }
                 host.status("tool");
+                let mut contents: Vec<(String, String)> = Vec::new();
+                let mut read_only_ids: HashSet<String> = HashSet::new();
+                let mut results: Vec<(ToolCall, ToolResult)> = Vec::new();
                 for (call, result) in self.run_group(group, &mode, &offered, cut_off, host, cancel).await {
                     round_images.extend(result.images.iter().cloned());
                     if result.success {
@@ -459,7 +611,32 @@ impl Agent {
                         failures += 1;
                     }
                     let text = if result.success { result.output.clone() } else { format!("Error: {}", result.error.clone().unwrap_or_else(|| "Tool failed.".into())) };
-                    self.history.push(json!({ "role": "tool", "tool_call_id": call.id, "content": cap_output(&text, TOOL_RESULT_CHAR_LIMIT) }));
+                    let text = if compact_tool_output(&self.settings) && COMPACTED_TOOLS.contains(&call.name.as_str()) {
+                        compact_tool_output_text(&text)
+                    } else {
+                        text
+                    };
+                    if is_read_only_tool(&call.name) {
+                        read_only_ids.insert(call.id.clone());
+                    }
+                    contents.push((call.id.clone(), text));
+                    results.push((call, result));
+                }
+                let deferred = deferred_result_ids(&contents, &read_only_ids, round_cap);
+                for (call, result) in results {
+                    let (_, text) = contents.iter().find(|(id, _)| id == &call.id).map(|(_, t)| (call.id.clone(), t.clone())).unwrap_or((call.id.clone(), String::new()));
+                    let content = if deferred.contains(&call.id) {
+                        "Not shown: the results of the calls before this one already fill the context window. Nothing is lost: call this again (alone or with fewer other calls) to get it.".to_string()
+                    } else {
+                        let threshold = spill_threshold_chars(&self.settings);
+                        if threshold > 0 && text.chars().count() as i64 > threshold {
+                            let (spilled, _) = spill_large_output(&call.name, &text, threshold, agent_temp_root().as_deref());
+                            cap_output(&spilled, TOOL_RESULT_CHAR_LIMIT)
+                        } else {
+                            cap_output(&text, TOOL_RESULT_CHAR_LIMIT)
+                        }
+                    };
+                    self.history.push(json!({ "role": "tool", "tool_call_id": call.id, "content": content }));
                     if call.name == "exit_plan_mode" && result.success {
                         mode_switch = Some("agent".into());
                     }
@@ -1308,6 +1485,7 @@ pub(crate) mod tests {
             agent.history.push(json!({ "role": "tool", "tool_call_id": format!("c{i}"), "content": "x".repeat(4000) }));
         }
         assert!(agent.compact(1_000_000).is_none(), "under budget: nothing happens");
+        agent.settings["contextCompactionStrategy"] = json!("drop");
         let note = agent.compact(4500).unwrap();
         assert!(note.contains("old tool results cleared") && note.contains("dropped"), "{note}");
         assert_eq!(agent.history[0]["content"], "task", "the first request stays");
@@ -1317,6 +1495,76 @@ pub(crate) mod tests {
         let kept = agent.history.last().unwrap();
         assert_eq!(kept["role"], "tool");
         assert!(!kept["content"].as_str().unwrap().starts_with(CLEARED_MARKER), "the newest results stay whole");
+    }
+
+    #[test]
+    fn compaction_is_configurable_enabled_strategy_and_keep_recent() {
+        let build = |settings: Value| {
+            let dir = std::env::temp_dir().join(format!("arzeno-compact-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
+            Agent::new(dir.clone(), settings, options, Default::default())
+        };
+        let fill = |agent: &mut Agent| {
+            agent.history.push(json!({ "role": "user", "content": "task" }));
+            for i in 0..20 {
+                agent.history.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }));
+                agent.history.push(json!({ "role": "tool", "tool_call_id": format!("c{i}"), "content": "x".repeat(4000) }));
+            }
+        };
+
+        // The clear strategy only clears old tool results; nothing is dropped.
+        let mut agent = build(default_settings());
+        fill(&mut agent);
+        let before = agent.history.len();
+        let note = agent.compact(4500).unwrap();
+        assert!(note.contains("old tool results cleared") && !note.contains("dropped"), "{note}");
+        assert_eq!(agent.history.len(), before, "the whole history stays");
+
+        // The drop strategy also removes older messages.
+        let mut settings = default_settings();
+        settings["contextCompactionStrategy"] = json!("drop");
+        let mut agent = build(settings);
+        fill(&mut agent);
+        let note = agent.compact(4500).unwrap();
+        assert!(note.contains("dropped"), "{note}");
+        assert!(agent.history.len() < 42, "older messages were removed");
+
+        // keepRecentMessages: only the newest N messages stay whole.
+        let mut settings = default_settings();
+        settings["keepRecentMessages"] = json!(4);
+        let mut agent = build(settings);
+        fill(&mut agent);
+        agent.compact(4500).unwrap();
+        let tools = agent.history.iter().filter(|m| m["role"] == "tool").count();
+        assert!(tools >= 4, "at least keepRecentMessages results stay whole");
+
+        // Disabled: compaction does not run during a request.
+        let mut settings = default_settings();
+        settings["contextCompactionEnabled"] = json!(false);
+        let mut agent = build(settings.clone());
+        fill(&mut agent);
+        assert!(!crate::settings::compaction_enabled(&agent.settings));
+    }
+
+    #[tokio::test]
+    async fn compaction_disabled_keeps_the_whole_history_in_the_request() {
+        let (base, seen) = fake_server(vec![text_reply("done")]).await;
+        let (mut agent, _) = agent_for(&base, "compaction-off");
+        let mut settings = agent.settings.clone();
+        settings["contextCompactionEnabled"] = json!(false);
+        agent.update_settings(settings);
+        // A history far over the allowance: with compaction off nothing is cleared or dropped.
+        for i in 0..20 {
+            agent.history.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }));
+            agent.history.push(json!({ "role": "tool", "tool_call_id": format!("c{i}"), "content": "x".repeat(4000) }));
+        }
+        let host = Recorder::default();
+        run(&mut agent, &host, "hi", "agent").await;
+        let body = seen.lock().unwrap()[0].clone();
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["role"] == "tool" && !m["content"].as_str().unwrap().starts_with(CLEARED_MARKER)), "an old tool result stayed whole");
+        assert!(!host.lines().iter().any(|l| l.contains("Context compacted")), "{:?}", host.lines());
     }
 
     #[test]

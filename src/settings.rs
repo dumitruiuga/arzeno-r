@@ -9,39 +9,43 @@ use crate::storage::StateStore;
 const SETTINGS_KEY: &str = "arzeno.settings";
 
 pub fn default_settings() -> Value {
-    json!({
-        "activeProviderId": "ollama-local",
-        "providers": [{ "id": "ollama-local", "name": "Ollama (local)", "type": "OpenAICompatible", "baseUrl": "http://localhost:11434/v1", "model": "llama3.1:8b", "apiKey": "" }],
-        "maxIterations": 160,
-        "marathonMode": false,
-        "maxContextK": 120,
-        "contextCompactionThreshold": 0.75,
-        "autoApplyEdits": false,
-        "timeoutSeconds": 180,
-        "streamResponses": true,
-        "temperature": 0.2,
-        "repeatPenalty": 1.1,
-        "reasoning": "auto",
-        "autoApproveTools": false,
-        "mcpServers": [],
-        "permissionRules": [],
-        "hooks": {},
-        "webSearch": { "provider": "duckduckgo" },
-        "lspServers": {},
-        "sandbox": "off",
-        "toolTimeoutSeconds": 600,
-        "spillThresholdChars": 30000,
-        "compactToolOutput": true,
-        "deferRareTools": true,
-        "capToolRound": true,
-        "turnSnapshots": true,
-        "scrubShellEnvironment": false,
-        "redaction": {
-            "enabled": true, "externalOnly": true,
-            "categories": { "apiKeys": true, "privateKeys": true, "connectionStrings": true, "envValues": true, "email": false, "phone": false, "iban": false, "cnp": false, "card": false, "entropy": true },
-            "customPatterns": []
-        }
-    })
+    let mut settings = json!({});
+    let map = settings.as_object_mut().unwrap();
+    map.insert("activeProviderId".into(), json!("ollama-local"));
+    map.insert("providers".into(), json!([{ "id": "ollama-local", "name": "Ollama (local)", "type": "OpenAICompatible", "baseUrl": "http://localhost:11434/v1", "model": "llama3.1:8b", "apiKey": "" }]));
+    map.insert("maxIterations".into(), json!(160));
+    map.insert("marathonMode".into(), json!(false));
+    map.insert("maxContextK".into(), json!(120));
+    map.insert("contextCompactionEnabled".into(), json!(true));
+    map.insert("contextCompactionStrategy".into(), json!("clear"));
+    map.insert("keepRecentMessages".into(), json!(8));
+    map.insert("contextCompactionThreshold".into(), json!(0.75));
+    map.insert("autoApplyEdits".into(), json!(false));
+    map.insert("timeoutSeconds".into(), json!(180));
+    map.insert("streamResponses".into(), json!(true));
+    map.insert("temperature".into(), json!(0.2));
+    map.insert("repeatPenalty".into(), json!(1.1));
+    map.insert("reasoning".into(), json!("auto"));
+    map.insert("autoApproveTools".into(), json!(false));
+    map.insert("mcpServers".into(), json!([]));
+    map.insert("permissionRules".into(), json!([]));
+    map.insert("hooks".into(), json!({}));
+    map.insert("webSearch".into(), json!({ "provider": "duckduckgo" }));
+    map.insert("lspServers".into(), json!({}));
+    map.insert("sandbox".into(), json!("off"));
+    map.insert("toolTimeoutSeconds".into(), json!(600));
+    map.insert("spillThresholdChars".into(), json!(30000));
+    map.insert("compactToolOutput".into(), json!(true));
+    map.insert("deferRareTools".into(), json!(true));
+    map.insert("capToolRound".into(), json!(true));
+    map.insert("turnSnapshots".into(), json!(true));
+    map.insert("scrubShellEnvironment".into(), json!(false));
+    map.insert("redaction".into(), json!({
+        "enabled": true, "externalOnly": true,
+        "categories": { "apiKeys": true, "privateKeys": true, "connectionStrings": true, "envValues": true, "email": false, "phone": false, "iban": false, "cnp": false, "card": false, "entropy": true },
+        "customPatterns": []
+    }));
+    settings
 }
 
 /// Defaults for what is missing; only known settings are kept (options of removed engines are dropped on load).
@@ -69,10 +73,14 @@ pub fn normalize(mut settings: Value) -> Value {
     let cap = if marathon { 1000.0 } else { 160.0 };
     let threshold = number(&settings, "contextCompactionThreshold", 0.75).clamp(0.5, 0.95);
     let timeout = number(&settings, "timeoutSeconds", 30.0).clamp(1.0, 600.0);
+    let keep = number(&settings, "keepRecentMessages", 8.0).clamp(2.0, 64.0) as u64;
+    let strategy = settings["contextCompactionStrategy"].as_str().unwrap_or("clear").to_string();
     if let Some(map) = settings.as_object_mut() {
         map.insert("maxIterations".into(), json!(iterations.clamp(1.0, cap) as u64));
         map.insert("contextCompactionThreshold".into(), json!(threshold));
         map.insert("timeoutSeconds".into(), json!(timeout as u64));
+        map.insert("keepRecentMessages".into(), json!(keep));
+        map.insert("contextCompactionStrategy".into(), json!(if strategy == "drop" { "drop" } else { "clear" }));
         let mut counter = 0u32;
         if let Some(Value::Array(providers)) = map.get_mut("providers") {
             for provider in providers.iter_mut() {
@@ -137,6 +145,43 @@ pub fn model_accepts_images(settings: &Value) -> bool {
 /// Output budget for one reply: a quarter of the context window, between 2K and 32K tokens.
 pub fn output_token_budget(context_tokens: u64) -> u64 {
     (context_tokens / 4).clamp(2048, 32768)
+}
+
+/// Whether compaction runs during a request (default on; `false` keeps the whole history until it overflows).
+pub fn compaction_enabled(settings: &Value) -> bool {
+    settings["contextCompactionEnabled"] != json!(false)
+}
+
+/// What compaction does when the context fills up: "clear" only clears old tool results, "drop" also removes older
+/// messages (the default). An unknown value behaves as "clear".
+pub fn compaction_strategy(settings: &Value) -> &'static str {
+    match settings["contextCompactionStrategy"].as_str() {
+        Some("drop") => "drop",
+        _ => "clear",
+    }
+}
+
+/// How many of the newest messages stay untouched while older ones are compacted (default 8).
+pub fn keep_recent_messages(settings: &Value) -> usize {
+    settings["keepRecentMessages"].as_u64().unwrap_or(8).clamp(2, 64) as usize
+}
+
+/// A tool result longer than this many characters is saved to a file and replaced by its start, end and the file's
+/// path (default 30000; 0 = never spill).
+pub fn spill_threshold_chars(settings: &Value) -> i64 {
+    settings["spillThresholdChars"].as_i64().unwrap_or(30_000).clamp(0, 1_000_000) as i64
+}
+
+/// Whether one round of tool results is kept within what is left of the context window (default on): results that no
+/// longer fit are deferred (the model asks again), never cut.
+pub fn cap_tool_round(settings: &Value) -> bool {
+    settings["capToolRound"] != json!(false)
+}
+
+/// Whether terminal noise (colour codes, progress redraws, repeated lines) is stripped from tool output before it
+/// enters the conversation (default on).
+pub fn compact_tool_output(settings: &Value) -> bool {
+    settings["compactToolOutput"] != json!(false)
 }
 
 /// The most lines asked for in one write_file part: about 40% of the output budget at ~10 tokens a line, rounded to 50.
@@ -260,6 +305,27 @@ mod tests {
         assert_eq!(output_token_budget(4_000), 2_048);
         assert_eq!(output_token_budget(1_000_000), 32_768);
         assert_eq!(file_part_lines(16_000), 650);
+    }
+
+    #[test]
+    fn compaction_settings_are_configurable_and_clamped() {
+        let mut settings = default_settings();
+        assert!(compaction_enabled(&settings));
+        assert_eq!(compaction_strategy(&settings), "clear");
+        assert_eq!(keep_recent_messages(&settings), 8);
+
+        settings["contextCompactionEnabled"] = json!(false);
+        assert!(!compaction_enabled(&settings));
+        settings["contextCompactionStrategy"] = json!("drop");
+        assert_eq!(compaction_strategy(&settings), "drop");
+        settings["contextCompactionStrategy"] = json!("weird");
+        assert_eq!(compaction_strategy(&settings), "clear", "an unknown strategy behaves as clear");
+
+        let n = normalize(json!({ "keepRecentMessages": 0, "contextCompactionStrategy": "drop" }));
+        assert_eq!(n["keepRecentMessages"], 2);
+        assert_eq!(n["contextCompactionStrategy"], "drop");
+        let big = normalize(json!({ "keepRecentMessages": 500 }));
+        assert_eq!(big["keepRecentMessages"], 64);
     }
 
     #[test]
