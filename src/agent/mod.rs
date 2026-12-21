@@ -1,5 +1,6 @@
 //! The agent: model → tool calls → results → model, until the model answers without a tool.
 
+pub mod attachments;
 pub mod browser;
 pub mod exec;
 pub mod hooks;

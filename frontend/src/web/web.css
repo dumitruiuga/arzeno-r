@@ -34,7 +34,9 @@
 .aw-menu-wrap { position: relative; }
 .aw-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 50; display: flex; flex-direction: column; min-width: 220px; padding: 4px; border: 1px solid var(--border-strong); border-radius: var(--r); background: var(--surface-2); box-shadow: var(--shadow); }
 .aw-menu button { padding: 7px 10px; border: 0; border-radius: var(--r-sm); background: transparent; text-align: left; cursor: pointer; }
-.aw-menu button:hover { background: var(--surface-3); }
+.aw-menu button:hover, .aw-menu a:hover { background: var(--surface-3); }
+.aw-menu a { padding: 7px 10px; border-radius: var(--r-sm); color: var(--text); text-decoration: none; }
+.aw-menu-projects { display: none; }
 
 /* Sign-in pages and dialogs */
 .aw-page { display: grid; place-items: center; min-height: 100vh; min-height: 100dvh; padding: 16px; overflow: auto; background: var(--bg); }
@@ -108,7 +110,18 @@
 .aw-toast-error { border-left-color: var(--red); }
 
 @media (max-width: 600px) {
-  .aw-topbar { padding: 0 6px 0 10px; gap: 4px; }
+  /* A phone: the bar fits one line. The user name shrinks to the arrow and "Projects" moves into the account menu. */
+  .aw-topbar { padding: 0 6px 0 10px; gap: 4px; height: 44px; }
+  .aw-brand { font-size: 14px; }
+  .aw-rust-badge { margin-left: 2px; padding: 0 5px; font-size: 9px; }
+  .aw-project-title { flex: 1 1 0; min-width: 34px; font-size: 12px; }
+  .aw-project-title::before { margin-right: 4px; }
+  .aw-user-name, .aw-projects-link { display: none; }
+  .aw-menu-projects { display: block; }
+  .aw-menu { min-width: 190px; }
+  .aw-views { padding: 1px; }
+  .aw-views button { padding: 0 5px; height: 28px; font-size: 11px; }
+  .aw-topbar .btn-small { padding: 0 8px; }
   .aw-card { padding: 16px; }
   .aw-project { flex-wrap: wrap; }
 }

@@ -212,6 +212,8 @@ pub trait Host: Send + Sync {
     fn context_dirty(&self) {}
     /// The active goal (marathon mode or the goal tool), or none once it ends or is complete.
     fn goal(&self, _goal: Option<&str>) {}
+    /// The context (what the model receives) changed: the context circle can be refreshed.
+    fn context(&self) {}
     async fn approve(&self, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval;
     async fn ask_user(&self, question: &str, options: &[Value], multi_select: bool) -> Option<String>;
     async fn plan_approval(&self, plan: &str) -> (bool, Option<String>);
@@ -251,6 +253,79 @@ pub struct Agent {
     found_deferred: Mutex<HashSet<String>>,
     /// The context window the model server said it really has, when that is smaller than the one in the settings.
     learned_window: Option<u64>,
+    /// What the model receives, readable without the agent (see `LiveContext`).
+    pub live: Arc<Mutex<LiveContext>>,
+}
+
+/// What the model receives, kept where the controller can read it while a run holds the agent: the context circle and
+/// the context viewer (as `getContextStats` and `getContextSnapshot` of the TypeScript agent).
+#[derive(Default)]
+pub struct LiveContext {
+    pub system: String,
+    pub tool_names: Vec<String>,
+    pub tool_tokens: u64,
+    pub history: Vec<Value>,
+    /// The reply (and reasoning) being generated right now.
+    pub reply: String,
+    pub reasoning: String,
+    pub generating_since: Option<Instant>,
+    /// Real tokens per estimated token, measured on the last request the server reported usage for.
+    pub scale: Option<f64>,
+}
+
+impl LiveContext {
+    /// Tokens by kind: (messages, tool results, system prompt and tool definitions), in real tokens.
+    pub fn tokens(&self) -> (u64, u64, u64) {
+        let (mut messages, mut results) = (0u64, 0u64);
+        for message in &self.history {
+            if message["role"] == "tool" { results += message_tokens(message) } else { messages += message_tokens(message) }
+        }
+        messages += estimate_tokens(&self.reply) + estimate_tokens(&self.reasoning);
+        let fixed = estimate_tokens(&self.system) + self.tool_tokens;
+        let scale = self.scale.unwrap_or(1.0);
+        let scaled = |n: u64| (n as f64 * scale).round() as u64;
+        (scaled(messages), scaled(results), scaled(fixed))
+    }
+
+    /// Everything the model receives, in order, plus the reply being generated right now.
+    pub fn snapshot(&self) -> String {
+        let (_, _, fixed) = self.tokens();
+        let mut parts = vec![
+            format!("===== SYSTEM PROMPT (~{} tokens) =====\n{}", estimate_tokens(&self.system), self.system),
+            format!("===== TOOLS ({} definitions, ~{} tokens) =====\n{}", self.tool_names.len(), self.tool_tokens, self.tool_names.join(", ")),
+        ];
+        let _ = fixed;
+        for (index, message) in self.history.iter().enumerate() {
+            let content = match &message["content"] {
+                Value::String(text) => text.clone(),
+                Value::Array(items) => items.iter().map(|p| p["text"].as_str().unwrap_or("[image]").to_string()).collect::<Vec<_>>().join("\n"),
+                _ => String::new(),
+            };
+            let calls = message["tool_calls"].as_array().filter(|c| !c.is_empty()).map(|calls| format!("\nTool calls: {}", calls.iter().map(|c| format!("{} {}", c["function"]["name"].as_str().unwrap_or(""), c["function"]["arguments"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n"))).unwrap_or_default();
+            let name = message["name"].as_str().map(|n| format!(" ({n})")).unwrap_or_default();
+            parts.push(format!("===== {}. {}{name} =====\n{content}{calls}", index + 1, message["role"].as_str().unwrap_or("").to_uppercase()));
+        }
+        if let Some(since) = self.generating_since {
+            let body = [if self.reasoning.is_empty() { String::new() } else { format!("[reasoning]\n{}", self.reasoning) }, if self.reply.is_empty() && self.reasoning.is_empty() { "Waiting for the model to start answering...".to_string() } else { self.reply.clone() }].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+            parts.push(format!("===== ASSISTANT (generating, {}s) =====\n{body}", since.elapsed().as_secs()));
+        }
+        parts.join("\n\n")
+    }
+}
+
+/// One question to the active model, answered in text (no tools): the helper calls such as "Enhance prompt".
+pub async fn ask_model(settings: &Value, system: &str, user: &str, temperature: f64) -> Result<String, String> {
+    let provider = active_provider(settings).ok_or("No model is set up. Open Settings and add a provider.")?;
+    let window = context_window(settings);
+    let request = ChatRequest {
+        messages: vec![json!({ "role": "system", "content": system }), json!({ "role": "user", "content": user })],
+        temperature: Some(temperature.min(settings["temperature"].as_f64().unwrap_or(temperature))),
+        max_tokens: Some((window / 125).clamp(512, 2000)),
+        ..Default::default()
+    };
+    let idle = Duration::from_secs(settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
+    let done = complete(&reqwest::Client::new(), &provider, &request, false, idle, &CancellationToken::new(), &mut |_| {}).await.map_err(|e| e.to_string())?;
+    Some(done.content.trim().to_string()).filter(|s| !s.is_empty()).ok_or_else(|| "The model returned an empty answer.".to_string())
 }
 
 /// A refusal because the conversation does not fit the context window: the tokens the request had and the window the
@@ -303,7 +378,7 @@ pub fn build_user_content(prompt: &str, attachments: &[Value]) -> String {
 impl Agent {
     pub fn new(root: PathBuf, settings: Value, options: AgentOptions, shells: super::shell::BackgroundShells) -> Self {
         let exec_options = super::exec::ExecOptions { env: options.env.clone(), shell_owner: options.shell_owner.clone(), shells: shells.clone(), web: options.web.clone(), skills: super::exec::SkillsConfig { trusted: options.trusted, home: options.home.clone(), store: options.store.clone() } };
-        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None };
+        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default() };
         agent.executor.set_settings(agent.settings.clone());
         agent
     }
@@ -504,6 +579,25 @@ impl Agent {
     }
 
     pub async fn run(&mut self, prompt: &str, mode: &str, attachments: &[Value], specialist: &str, host: &dyn Host, cancel: &CancellationToken) {
+        self.run_inner(prompt, mode, attachments, specialist, host, cancel).await;
+        // Whatever way it ended: the final history, and no reply in progress.
+        self.publish_history();
+        {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.reply.clear();
+            live.reasoning.clear();
+            live.generating_since = None;
+        }
+        if self.options.subagent.is_none() {
+            host.context();
+        }
+    }
+
+    fn publish_history(&self) {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).history = self.history.clone();
+    }
+
+    async fn run_inner(&mut self, prompt: &str, mode: &str, attachments: &[Value], specialist: &str, host: &dyn Host, cancel: &CancellationToken) {
         self.call_counts.clear();
         self.history.push(json!({ "role": "user", "content": build_user_content(prompt, attachments) }));
         if self.options.subagent.is_none() && !super::hooks::hooks_for(&self.settings["hooks"], "UserPromptSubmit", None).is_empty() {
@@ -597,6 +691,18 @@ impl Agent {
                 max_tokens: Some(output_budget),
                 reasoning: self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string),
             };
+            if self.options.subagent.is_none() {
+                let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+                live.system = system.clone();
+                live.tool_names = if forcing { Vec::new() } else { tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect() };
+                live.tool_tokens = tool_tokens;
+                live.history = self.history.clone();
+                live.reply.clear();
+                live.reasoning.clear();
+                live.generating_since = Some(Instant::now());
+                drop(live);
+                host.context();
+            }
             host.status("thinking");
             let completion = match self.request_model(&request, host, cancel).await {
                 Ok(done) => done,
@@ -629,6 +735,13 @@ impl Agent {
             let mut completion = completion;
             // A server that reports no usage still gets a prompt size, marked as an estimate.
             if let Some(metrics) = completion.metrics.as_mut() {
+                if let Some(real) = metrics["promptTokens"].as_u64().filter(|n| *n > 0) {
+                    // Real tokens against the estimate of what was sent: the context circle shows how full the window really is.
+                    let estimate = estimate_tokens(&Value::Array(request.messages.clone()).to_string()) + estimate_tokens(&Value::Array(request.tools.clone()).to_string());
+                    if estimate > 0 {
+                        self.live.lock().unwrap_or_else(|e| e.into_inner()).scale = Some((real as f64 / estimate as f64).clamp(0.75, 2.0));
+                    }
+                }
                 if metrics["promptTokens"].is_null() {
                     let prompt = estimate_tokens(&Value::Array(request.messages.clone()).to_string()) + estimate_tokens(&Value::Array(request.tools.clone()).to_string());
                     metrics["promptTokens"] = json!(prompt);
@@ -772,6 +885,10 @@ impl Agent {
                         host.goal(self.executor.active_goal().as_deref());
                     }
                 }
+            }
+            if self.options.subagent.is_none() {
+                self.publish_history();
+                host.context();
             }
             if !round_images.is_empty() && crate::settings::model_accepts_images(&self.settings) {
                 let mut parts = vec![json!({ "type": "text", "text": "Images from the tool calls above:" })];

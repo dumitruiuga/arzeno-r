@@ -575,3 +575,26 @@ async fn a_server_can_show_one_folder_as_its_only_project() {
     assert_eq!(send(&h.router, post("/api/projects", json!({ "name": "another" })).cookie(&jar)).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(send(&h.router, delete("/api/projects/My-Workspace--v2-").cookie(&jar)).await.status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn the_projects_page_searches_deletes_and_opens_conversations() {
+    let h = harness("history-routes");
+    let jar = sign_in(&h).await;
+    // Signed in only.
+    assert_eq!(send(&h.router, get("/api/search?q=x")).await.status, StatusCode::UNAUTHORIZED);
+    let found = send(&h.router, get("/api/search?q=").cookie(&jar)).await;
+    assert_eq!(found.status, StatusCode::OK);
+    let body = found.json();
+    assert_eq!(body["results"], json!([]));
+    let demo = body["projects"].as_array().unwrap().iter().find(|p| p["name"] == "demo").expect("the project is listed").clone();
+    let id = demo["workspaceId"].as_str().unwrap().to_string();
+    assert_eq!(id.len(), 16);
+    // Deleting a history: only a well-formed project id is accepted.
+    for bad in ["", "../x", "ABCDEF0123456789", "short"] {
+        assert_eq!(send(&h.router, post("/api/history/delete", json!({ "workspaceId": bad })).cookie(&jar)).await.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(send(&h.router, post("/api/history/delete", json!({ "workspaceId": id })).cookie(&jar)).await.status, StatusCode::OK);
+    // Opening a conversation: the project must exist.
+    assert_eq!(send(&h.router, post("/api/projects/demo/conversation", json!({ "conversationId": "c1" })).cookie(&jar)).await.status, StatusCode::OK);
+    assert_eq!(send(&h.router, post("/api/projects/nope/conversation", json!({ "conversationId": "c1" })).cookie(&jar)).await.status, StatusCode::NOT_FOUND);
+}

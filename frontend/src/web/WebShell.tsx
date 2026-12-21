@@ -58,10 +58,11 @@ export function TopBar({ project, connection, username, view, onView, canSplit }
           {text(item === 'chat' ? 'viewChat' : item === 'files' ? 'viewFiles' : item === 'browser' ? 'viewBrowser' : item === 'shell' ? 'viewShell' : 'viewBoth')}
         </button>)}
       </div>}
-      {project && <a className="btn btn-small btn-quiet" href="/">{text('projects')}</a>}
+      {project && <a className="btn btn-small btn-quiet aw-projects-link" href="/">{text('projects')}</a>}
       <div className="aw-menu-wrap">
-        <button className="btn btn-small btn-quiet" onClick={() => setMenu(!menu)} aria-expanded={menu}>{username || text('account')} ▾</button>
+        <button className="btn btn-small btn-quiet" onClick={() => setMenu(!menu)} aria-expanded={menu}><span className="aw-user-name">{username || text('account')}</span> ▾</button>
         {menu && <div className="aw-menu" onMouseLeave={() => setMenu(false)}>
+          {project && <a className="aw-menu-projects" href="/">{text('projects')}</a>}
           {project && <button onClick={() => { setMenu(false); window.dispatchEvent(new CustomEvent('arzeno-open-settings')); }}>{text('settings')}</button>}
           <button onClick={() => { setMenu(false); setPassword(true); }}>{text('changePassword')}</button>
           <button onClick={() => void signOut(false)}>{text('signOut')}</button>

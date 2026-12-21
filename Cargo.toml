@@ -1,6 +1,6 @@
 [package]
 name = "arzeno"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Arzeno: an autonomous coding agent that reads, edits, runs and verifies your code, with you approving every change."
 license-file = "LICENSE"
@@ -35,6 +35,7 @@ flate2 = "1"
 tokio-util = { version = "0.7", features = ["io"] }
 tracing-subscriber = "0.3"
 tokio-tungstenite = "0.26"
+lopdf = { version = "0.48", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

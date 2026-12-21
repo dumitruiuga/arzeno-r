@@ -38,6 +38,10 @@ pub struct AppContext {
     pub hide: Box<dyn Fn(&str) + Send + Sync>,
     /// Whether a project was taken off the sidebar list.
     pub hidden: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Deletes the conversations of a project (by id; the folder when the page knows it): an error when it cannot be done.
+    pub delete_history: Box<dyn Fn(&str, Option<String>) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>,
+    /// A path relative to the projects root, when it stays inside it.
+    pub resolve_in_root: Box<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>,
     /// Whether the agent is working in a project (any project of the server, not only this controller's).
     pub working: Box<dyn Fn(&str) -> bool + Send + Sync>,
     /// Sends every open page the project list again (a project started or stopped working).
@@ -85,6 +89,12 @@ struct Inner {
     st: Mutex<St>,
     prompts: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
     agents: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Agent>>>>,
+    /// What each agent's model receives, readable while a run holds the agent.
+    lives: Mutex<HashMap<String, Arc<Mutex<crate::agent::run::LiveContext>>>>,
+    /// When the context circle was last sent while a reply streamed (at most about once a second).
+    last_stream_context: Mutex<std::time::Instant>,
+    /// Stops the element pick in progress (the chat's Cancel button).
+    pick_cancel: Mutex<Option<CancellationToken>>,
     runs: Mutex<HashMap<String, Run>>,
     guidance: Mutex<HashMap<String, Arc<Mutex<Vec<String>>>>>,
     /// The settings the MCP servers were started with, and the servers.
@@ -139,6 +149,85 @@ fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_string()
 }
 
+/// The conversations of every project that match a query (the search panel, and the projects page through `/api/search`).
+pub fn search_conversations(ctx: &AppContext, active: Option<&str>, query: &str) -> Value {
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let (mut results, mut summaries) = (Vec::new(), Vec::new());
+    for (name, path) in (ctx.projects)() {
+        let id = workspace_id(&path);
+        let stored: Vec<Value> = ctx.state.get(&format!("arzeno.conversations.{id}")).unwrap_or_default();
+        let named = !words.is_empty() && words.iter().all(|w| name.to_lowercase().contains(w));
+        let mut count = 0;
+        for conversation in &stored {
+            if conversation["messages"].as_array().map(Vec::is_empty).unwrap_or(true) {
+                continue;
+            }
+            count += 1;
+            if words.is_empty() {
+                continue;
+            }
+            let title = text(conversation, "title");
+            let in_title = words.iter().all(|w| title.to_lowercase().contains(w));
+            let matching: Vec<&Value> = conversation["messages"].as_array().into_iter().flatten().filter(|m| words.iter().any(|w| text(m, "content").to_lowercase().contains(w))).collect();
+            if !in_title && matching.is_empty() {
+                continue;
+            }
+            let snippet = matching.first().map(|m| text(m, "content").chars().take(160).collect::<String>());
+            results.push(json!({
+                "workspaceId": id, "projectName": name, "projectPath": path.to_string_lossy(), "conversationId": conversation["id"], "title": title,
+                "updatedAt": conversation["updatedAt"], "messageCount": conversation["messages"].as_array().map(Vec::len).unwrap_or(0),
+                "matchIn": if in_title { "title" } else { "text" }, "matches": matching.len(), "snippet": snippet, "snippetRole": matching.first().map(|m| m["role"].clone())
+            }));
+        }
+        let updated = stored.iter().filter_map(|c| c["updatedAt"].as_u64()).max().unwrap_or(0);
+        if count > 0 || named || words.is_empty() {
+            summaries.push(json!({ "workspaceId": id, "name": name, "path": path.to_string_lossy(), "conversations": count, "updatedAt": updated, "open": true, "active": active == Some(name.as_str()), "working": (ctx.working)(&name), "exists": path.exists() }));
+        }
+    }
+    results.sort_by(|a, b| b["updatedAt"].as_u64().cmp(&a["updatedAt"].as_u64()));
+    results.truncate(50);
+    json!({ "type": "conversation-search-results", "query": query, "results": results, "projects": summaries })
+}
+
+/// What an element the user picked in the browser becomes in the chat: a description (selector, text, HTML, styles) and a
+/// screenshot of it.
+fn element_attachments(picked: &Value) -> Vec<Value> {
+    let host = reqwest::Url::parse(picked["url"].as_str().unwrap_or("")).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| picked["url"].as_str().unwrap_or("").to_string());
+    let tag = picked["tag"].as_str().unwrap_or("element");
+    let id = picked["attributes"]["id"].as_str().map(|i| format!("#{i}")).unwrap_or_default();
+    let label = format!("<{tag}{id}> · {host}");
+    let attributes = picked["attributes"].as_object().map(|a| a.iter().map(|(k, v)| format!("{k}=\"{}\"", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let style = picked["style"].as_object().map(|s| s.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+    let round = |v: &Value| v.as_f64().unwrap_or(0.0).round() as i64;
+    let rect = &picked["rect"];
+    let mut lines = vec![
+        "Element the user picked in the browser:".to_string(),
+        format!("Page: {} — {}", picked["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("(untitled)"), picked["url"].as_str().unwrap_or("")),
+        format!("Selector: {}", picked["selector"].as_str().unwrap_or("")),
+        format!("Tag: {tag}{}", if attributes.is_empty() { String::new() } else { format!(" ({attributes})") }),
+    ];
+    if let Some(text) = picked["text"].as_str().filter(|t| !t.is_empty()) {
+        lines.push(format!("Text: \"{text}\""));
+    }
+    lines.push(format!("Box: {}×{} at ({}, {})", round(&rect["width"]), round(&rect["height"]), round(&rect["x"]), round(&rect["y"])));
+    lines.push(format!("Computed style: {style}"));
+    lines.push("HTML:".into());
+    lines.push(picked["html"].as_str().unwrap_or("").to_string());
+    lines.push("(The browser tool can act on it with selector=<the selector above>.)".into());
+    let mut attachments = vec![json!({ "path": label, "kind": "element", "content": lines.join("\n") })];
+    if let Some(shot) = picked["screenshot"].as_str() {
+        attachments.push(json!({ "path": format!("#element-{:x}", now_ms()), "kind": "image", "content": shot }));
+    }
+    attachments
+}
+
+/// Removes the saved conversations of a project (its files stay).
+pub fn delete_stored_conversations(ctx: &AppContext, workspace_id: &str) {
+    for key in ["arzeno.conversations", "arzeno.activeConversation", "arzeno.conversation"] {
+        ctx.state.update(&format!("{key}.{workspace_id}"), Value::Null);
+    }
+}
+
 impl Controller {
     pub fn new(name: String, root: PathBuf, ctx: Arc<AppContext>) -> Self {
         let workspace_id = workspace_id(&root);
@@ -152,7 +241,7 @@ impl Controller {
         let mode = ctx.state.get::<String>("arzeno.selectedMode").unwrap_or_else(|| "agent".into());
         let (events, _) = broadcast::channel(1024);
         let st = St { auto_approve: settings["autoApproveTools"] == json!(true), settings, conversations, active, mode, status: "idle".into(), skip_all: false, session_allows: HashSet::new(), draft: (String::new(), json!([])), pending_prompts: Vec::new() };
-        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), runs: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
+        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), lives: Mutex::new(HashMap::new()), last_stream_context: Mutex::new(std::time::Instant::now()), pick_cancel: Mutex::new(None), runs: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -161,6 +250,11 @@ impl Controller {
 
     pub fn is_working(&self) -> bool {
         !self.inner.runs.lock().unwrap().is_empty()
+    }
+
+    /// The id of this project's saved conversations (16 hex characters of the folder's hash).
+    pub fn workspace_id(&self) -> &str {
+        &self.inner.workspace_id
     }
 
     /// Sends this controller's pages the project list again (what is working changed in some project).
@@ -299,6 +393,100 @@ impl Controller {
             }
             "file-change-decision" => inner.decide_change(&message["change"], message["decision"].as_str().unwrap_or("")),
             "conversation-search" => send(inner.search(&text(&message, "query"))),
+            "browser-open" => {
+                // The user opened it from the chat, so no approval: the agent's own navigation still asks per site.
+                let session = inner.browser_session();
+                match session.show(Some(&text(&message, "url"))).await {
+                    Ok(url) => send(json!({ "type": "browser-open-state", "state": "ok", "message": url })),
+                    Err(error) => send(json!({ "type": "browser-open-state", "state": "error", "message": error })),
+                }
+            }
+            "browser-pick-cancel" => {
+                if let Some(token) = inner.pick_cancel.lock().unwrap().take() {
+                    token.cancel();
+                }
+            }
+            "browser-pick" => {
+                send(json!({ "type": "browser-pick-state", "state": "waiting" }));
+                let session = inner.browser_session();
+                let url = session.active_url().await.unwrap_or_default();
+                if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file:")) {
+                    send(json!({ "type": "browser-pick-state", "state": "error", "message": "The browser window is open: go to the page you want, then press \"Pick element\" again." }));
+                } else {
+                    let token = CancellationToken::new();
+                    *inner.pick_cancel.lock().unwrap() = Some(token.clone());
+                    let picked = session.pick_element(&token, Duration::from_secs(300)).await;
+                    inner.pick_cancel.lock().unwrap().take();
+                    match picked {
+                        Ok(Some(picked)) => {
+                            send(json!({ "type": "attachments", "attachments": element_attachments(&picked) }));
+                            send(json!({ "type": "browser-pick-state", "state": "done" }));
+                        }
+                        Ok(None) => send(json!({ "type": "browser-pick-state", "state": "cancelled" })),
+                        Err(error) => send(json!({ "type": "browser-pick-state", "state": "error", "message": error })),
+                    }
+                }
+            }
+            "attach-file-data" => {
+                use base64::Engine;
+                let attachments: Vec<Value> = message["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(10)
+                    .filter_map(|file| {
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(file["data"].as_str()?).ok()?;
+                        Some(crate::agent::attachments::read_attachment(file["name"].as_str().unwrap_or("file"), &bytes, &inner.ctx.config.agent_temp))
+                    })
+                    .collect();
+                if !attachments.is_empty() {
+                    send(json!({ "type": "attachments", "attachments": attachments }));
+                }
+            }
+            "attach-workspace-path" => {
+                if let Some(attachment) = inner.workspace_attachment(&text(&message, "path"), message["kind"] == "folder") {
+                    send(json!({ "type": "attachments", "attachments": [attachment] }));
+                }
+            }
+            "pick-files" | "pick-folder" => {
+                let folders = message["type"] == "pick-folder";
+                let title = if folders { "Attach folder" } else { "Attach files" };
+                let picked = inner.dialog(json!({ "kind": "pick-paths", "title": title, "files": !folders, "folders": folders, "many": !folders, "openLabel": title, "start": inner.name })).await;
+                let attachments: Vec<Value> = picked.as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|p| (inner.ctx.resolve_in_root)(p)).filter(|p| if folders { p.is_dir() } else { p.is_file() }).take(10).map(|absolute| inner.attachment_for(&absolute)).collect();
+                if !attachments.is_empty() {
+                    send(json!({ "type": "attachments", "attachments": attachments }));
+                }
+            }
+            "enhance-prompt" => {
+                let content = text(&message, "content");
+                if !content.trim().is_empty() {
+                    match inner.enhance_prompt(content.trim()).await {
+                        Ok(enhanced) => send(json!({ "type": "enhanced-prompt", "content": enhanced })),
+                        Err(error) => send(json!({ "type": "error", "message": format!("Could not enhance prompt: {error}") })),
+                    }
+                }
+            }
+            "project-delete" => {
+                let (id, path) = (text(&message, "workspaceId"), text(&message, "projectPath"));
+                if let Err(error) = (inner.ctx.delete_history)(&id, if path.is_empty() { None } else { Some(path) }).await {
+                    inner.emit(json!({ "type": "error", "message": error }));
+                }
+                send(inner.search(&text(&message, "query")));
+            }
+            "context-snapshot-request" => {
+                let active = inner.active_id();
+                let live = inner.lives.lock().unwrap().get(&active).cloned();
+                let content = match (message["agent"].is_string(), live) {
+                    (true, _) => "The context of this sub-agent is not kept: only the conversation's own context can be viewed.".to_string(),
+                    (false, Some(live)) if !live.lock().unwrap_or_else(|e| e.into_inner()).system.is_empty() => live.lock().unwrap_or_else(|e| e.into_inner()).snapshot(),
+                    _ => "Nothing has been sent to the model in this conversation yet: the context shows after the first request.".to_string(),
+                };
+                let mut reply = json!({ "type": "context-snapshot", "content": content, "redacting": false });
+                if let Some(agent) = message["agent"].as_str() {
+                    reply["agent"] = json!(agent);
+                }
+                send(reply);
+            }
             "refresh-store" => {
                 inner.emit(inner.store_items_message());
                 inner.store_status("Local store loaded. Use the agent to search online skills with search_skills.", false);
@@ -389,6 +577,19 @@ impl Inner {
     }
 
     fn context_info(&self) -> Value {
+        // What the model receives, as the agent publishes it: readable while a run holds the agent, and with the tool
+        // results in it (the bulk of a long session), which the visible messages do not have.
+        let live = {
+            let st = self.st.lock().unwrap();
+            self.lives.lock().unwrap().get(&st.active).cloned().map(|l| (l, context_window(&st.settings)))
+        };
+        if let Some((live, window)) = live {
+            let live = live.lock().unwrap_or_else(|e| e.into_inner());
+            if !live.system.is_empty() {
+                let (messages, results, fixed) = live.tokens();
+                return json!({ "type": "context-info", "usedTokens": messages + results + fixed, "maxTokens": window, "reservedTokens": output_token_budget(window), "messagesTokens": messages, "toolTokens": results, "systemTokens": fixed });
+            }
+        }
         let (settings, messages, mode, history) = {
             let st = self.st.lock().unwrap();
             let messages = st.conversations.iter().find(|c| c["id"] == st.active.as_str()).map(|c| c["messages"].to_string()).unwrap_or_default();
@@ -405,6 +606,83 @@ impl Inner {
             (estimate_tokens(&history), estimate_tokens(&Value::Array(tools).to_string()), 2500)
         };
         json!({ "type": "context-info", "usedTokens": messages_tokens + tool_tokens + system_tokens, "maxTokens": window, "reservedTokens": output_token_budget(window), "messagesTokens": messages_tokens, "toolTokens": tool_tokens, "systemTokens": system_tokens })
+    }
+
+    /// The reply (or reasoning) being generated: the context viewer shows it, and the circle grows with it (about once
+    /// a second, not with every token).
+    fn stream_context(&self, conversation: &str, reply: Option<&str>, reasoning: Option<&str>) {
+        if let Some(live) = self.lives.lock().unwrap().get(conversation) {
+            let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reply) = reply {
+                live.reply = reply.to_string();
+            }
+            if let Some(reasoning) = reasoning {
+                live.reasoning = reasoning.to_string();
+            }
+        }
+        let due = {
+            let mut last = self.last_stream_context.lock().unwrap();
+            let due = last.elapsed() >= Duration::from_millis(1000);
+            if due {
+                *last = std::time::Instant::now();
+            }
+            due
+        };
+        if due && self.active_id() == conversation {
+            self.emit(self.context_info());
+        }
+    }
+
+    /// The attachment for a file or folder: the page shows its path, the model gets its text (or a folder listing).
+    fn attachment_for(&self, absolute: &Path) -> Value {
+        let display = absolute.strip_prefix(self.root.canonicalize().unwrap_or_else(|_| self.root.clone())).or_else(|_| absolute.strip_prefix(&self.root)).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| absolute.to_string_lossy().into_owned());
+        if absolute.is_dir() {
+            let mut entries = Vec::new();
+            fn walk(dir: &Path, base: &Path, depth: usize, entries: &mut Vec<String>) {
+                if depth > 3 || entries.len() >= 200 {
+                    return;
+                }
+                let Ok(read) = std::fs::read_dir(dir) else { return };
+                let mut children: Vec<_> = read.filter_map(|e| e.ok()).collect();
+                children.sort_by_key(|e| e.file_name());
+                for entry in children {
+                    if entries.len() >= 200 {
+                        return;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if ["node_modules", ".git", "out", ".arzeno"].contains(&name.as_str()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let relative = path.strip_prefix(base).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or(name);
+                    entries.push(if path.is_dir() { format!("{relative}/") } else { relative });
+                    if path.is_dir() {
+                        walk(&path, base, depth + 1, entries);
+                    }
+                }
+            }
+            walk(absolute, absolute, 0, &mut entries);
+            return json!({ "path": display, "kind": "folder", "content": entries.join("\n") });
+        }
+        crate::agent::attachments::read_attachment_file(absolute, &display, &self.ctx.config.agent_temp)
+    }
+
+    /// A file or folder of this project (from an @ mention or the workspace search), refusing paths that leave it.
+    fn workspace_attachment(&self, relative: &str, folder: bool) -> Option<Value> {
+        let root = self.root.canonicalize().ok()?;
+        let absolute = self.root.join(relative.trim_start_matches(['/', '\\'])).canonicalize().ok()?;
+        (absolute.starts_with(&root) && absolute != root && if folder { absolute.is_dir() } else { absolute.is_file() }).then(|| self.attachment_for(&absolute))
+    }
+
+    /// "Enhance prompt": the active model rewrites what the user typed to be clearer for a coding agent.
+    async fn enhance_prompt(&self, prompt: &str) -> Result<String, String> {
+        let settings = self.st.lock().unwrap().settings.clone();
+        crate::agent::run::ask_model(&settings, "Rewrite the user prompt to be clearer, more specific, and easier for a coding agent to execute. Preserve the original intent, constraints, language, and requested output. Add useful acceptance criteria only when implied by the request. Return only the rewritten prompt, with no preamble, explanation, quotes, or markdown fences.", prompt, 0.3).await
+    }
+
+    /// The agent's browser (one window for the whole server).
+    fn browser_session(&self) -> Arc<crate::agent::browser::BrowserSession> {
+        crate::agent::browser::shared(agent_environment(&self.ctx.config.agent_home, &self.ctx.config.agent_temp))
     }
 
     fn project_named_by_path(&self, path: &str) -> Option<String> {
@@ -590,6 +868,7 @@ impl Inner {
         // The run just started has its prompt in the conversation already: the agent adds it itself.
         agent.restore(&messages[..messages.len().saturating_sub(1)]);
         agent.guidance = self.guidance_for(conversation);
+        self.lives.lock().unwrap().insert(conversation.to_string(), agent.live.clone());
         let agent = Arc::new(tokio::sync::Mutex::new(agent));
         self.agents.lock().unwrap().insert(conversation.to_string(), agent.clone());
         agent
@@ -852,57 +1131,26 @@ impl Inner {
     // ===== Search =====
 
     fn search(&self, query: &str) -> Value {
-        let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
-        let (mut results, mut summaries) = (Vec::new(), Vec::new());
-        for (name, path) in (self.ctx.projects)() {
-            let id = workspace_id(&path);
-            let stored: Vec<Value> = self.ctx.state.get(&format!("arzeno.conversations.{id}")).unwrap_or_default();
-            let named = !words.is_empty() && words.iter().all(|w| name.to_lowercase().contains(w));
-            let mut count = 0;
-            for conversation in &stored {
-                if conversation["messages"].as_array().map(Vec::is_empty).unwrap_or(true) {
-                    continue;
-                }
-                count += 1;
-                if words.is_empty() {
-                    continue;
-                }
-                let title = text(conversation, "title");
-                let in_title = words.iter().all(|w| title.to_lowercase().contains(w));
-                let matching: Vec<&Value> = conversation["messages"].as_array().into_iter().flatten().filter(|m| words.iter().any(|w| text(m, "content").to_lowercase().contains(w))).collect();
-                if !in_title && matching.is_empty() {
-                    continue;
-                }
-                let snippet = matching.first().map(|m| text(m, "content").chars().take(160).collect::<String>());
-                results.push(json!({
-                    "workspaceId": id, "projectName": name, "projectPath": path.to_string_lossy(), "conversationId": conversation["id"], "title": title,
-                    "updatedAt": conversation["updatedAt"], "messageCount": conversation["messages"].as_array().map(Vec::len).unwrap_or(0),
-                    "matchIn": if in_title { "title" } else { "text" }, "matches": matching.len(), "snippet": snippet, "snippetRole": matching.first().map(|m| m["role"].clone())
-                }));
-            }
-            let updated = stored.iter().filter_map(|c| c["updatedAt"].as_u64()).max().unwrap_or(0);
-            if count > 0 || named || words.is_empty() {
-                summaries.push(json!({ "workspaceId": id, "name": name, "path": path.to_string_lossy(), "conversations": count, "updatedAt": updated, "open": true, "active": name == self.name, "working": false, "exists": path.exists() }));
-            }
-        }
-        results.sort_by(|a, b| b["updatedAt"].as_u64().cmp(&a["updatedAt"].as_u64()));
-        results.truncate(50);
-        json!({ "type": "conversation-search-results", "query": query, "results": results, "projects": summaries })
+        search_conversations(&self.ctx, Some(&self.name), query)
     }
 
     // ===== Actions on one message =====
 
     /// A question to the user in a dialog of the page (the srv channel's `host-dialog`); true when they confirmed.
     async fn confirm(&self, message: &str, detail: &str, action: &str) -> bool {
+        self.dialog(json!({ "kind": "confirm", "message": message, "detail": detail, "action": action })).await == json!(true)
+    }
+
+    /// A dialog of the page (the in-page overlays of the web host): shown to every page open on the project until one answers.
+    async fn dialog(&self, dialog: Value) -> Value {
         let id = new_id("dialog");
-        let dialog = json!({ "kind": "confirm", "message": message, "detail": detail, "action": action });
         let (tx, rx) = oneshot::channel();
         self.dialogs.lock().unwrap().insert(id.clone(), (dialog.clone(), tx));
         self.emit(json!({ "__srv": { "type": "host-dialog", "id": id, "project": self.name, "dialog": dialog } }));
         let answer = rx.await.unwrap_or(Value::Null);
         self.dialogs.lock().unwrap().remove(&id);
         self.emit(json!({ "__srv": { "type": "host-dialog-closed", "id": id } }));
-        answer == json!(true)
+        answer
     }
 
     fn dialog_answer(&self, id: &str, result: Value) {
@@ -1251,7 +1499,16 @@ impl RunHost {
 
 #[async_trait]
 impl Host for RunHost {
+    fn context(&self) {
+        if self.visible() {
+            self.inner.emit(self.inner.context_info());
+        }
+    }
+
     fn agent_message(&self, content: &str, streaming: bool, metrics: Option<&Value>) {
+        if streaming {
+            self.inner.stream_context(&self.conversation, Some(content), None);
+        }
         if self.visible() {
             self.inner.emit(json!({ "type": "agent-message", "role": "agent", "content": content, "streaming": streaming, "metrics": metrics }));
         }
@@ -1280,6 +1537,9 @@ impl Host for RunHost {
     }
 
     fn thinking(&self, content: &str, streaming: bool) {
+        if streaming {
+            self.inner.stream_context(&self.conversation, None, Some(content));
+        }
         if self.visible() {
             self.inner.emit(json!({ "type": "agent-message", "role": "thinking", "content": content, "streaming": streaming }));
         }
@@ -1438,6 +1698,8 @@ mod tests {
             trusted: Box::new(|_| true),
             hide: Box::new(|_| {}),
             hidden: Box::new(|_| false),
+            delete_history: Box::new(|_, _| Box::pin(async { Ok(()) })),
+            resolve_in_root: Box::new(|_| None),
             working: Box::new(|name| name == "other"),
             refresh_projects: Box::new(|| {}),
             open_conversation: Box::new(|_, _| {}),
@@ -2110,5 +2372,77 @@ mod tests {
         assert_eq!(projects[0]["working"], false);
         let other = projects.as_array().unwrap().iter().find(|p| p["name"] == "other").expect("the other project is listed");
         assert_eq!(other["working"], true, "{projects}");
+    }
+
+    #[tokio::test]
+    async fn the_context_counts_the_tool_results_and_the_viewer_shows_what_the_model_received() {
+        let (base, _) = fake_server(vec![tool_reply(vec![("c1", "read_file", json!({ "file_path": "notes.txt" }))]), text_reply("Read it.")]).await;
+        let mut r = rig("context-live", &base);
+        std::fs::write(r.root.join("notes.txt"), "a line of the notes file\n".repeat(2000)).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "user-message", "content": "read the notes", "mode": "agent", "attachments": [] }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        // The circle grew with the file the agent read, while the visible messages are only two short lines.
+        let infos: Vec<&Value> = got.iter().filter(|m| m["type"] == "context-info").collect();
+        let last = infos.last().expect("the page got context updates during the run");
+        assert!(last["toolTokens"].as_u64().unwrap() > 3000, "the tool result is in the context: {last}");
+        assert!(infos.len() >= 3, "it was refreshed during the run, not only at the end: {}", infos.len());
+        let used: Vec<u64> = infos.iter().map(|m| m["usedTokens"].as_u64().unwrap()).collect();
+        assert!(used.windows(2).any(|w| w[1] > w[0]), "{used:?}");
+        // The viewer gets the real context: system prompt, tools and every message in order.
+        r.controller.handle(json!({ "type": "context-snapshot-request", "masked": false }), &tx).await;
+        let replies = drain(&mut rx).await;
+        let snapshot = replies.iter().find(|m| m["type"] == "context-snapshot").expect("a snapshot answers the request")["content"].as_str().unwrap().to_string();
+        assert!(snapshot.contains("===== SYSTEM PROMPT") && snapshot.contains("===== TOOLS (") && snapshot.contains("USER") && snapshot.contains("a line of the notes file"), "{}", &snapshot[..300.min(snapshot.len())]);
+    }
+
+    #[tokio::test]
+    async fn files_from_the_device_and_the_project_become_attachments_and_nothing_outside_the_project_does() {
+        use base64::Engine;
+        let r = rig("attach", "http://127.0.0.1:9/v1");
+        std::fs::create_dir_all(r.root.join("src")).unwrap();
+        std::fs::write(r.root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(r.root.parent().unwrap().join("secret.txt"), "outside").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        r.controller.handle(json!({ "type": "attach-file-data", "files": [{ "name": "notes.txt", "data": b64(b"din telefon") }, { "name": "poza.jpg", "data": b64(&[1, 2, 3]) }] }), &tx).await;
+        let got = drain(&mut rx).await;
+        let attachments = got.iter().find(|m| m["type"] == "attachments").unwrap()["attachments"].as_array().unwrap().clone();
+        assert_eq!((attachments[0]["path"].as_str(), attachments[0]["kind"].as_str(), attachments[0]["content"].as_str()), (Some("notes.txt"), Some("file"), Some("din telefon")));
+        assert_eq!(attachments[1]["kind"], "image");
+        // A file and a folder of the project.
+        r.controller.handle(json!({ "type": "attach-workspace-path", "path": "src/main.rs", "kind": "file" }), &tx).await;
+        r.controller.handle(json!({ "type": "attach-workspace-path", "path": "src", "kind": "folder" }), &tx).await;
+        // Paths that leave the project are refused.
+        r.controller.handle(json!({ "type": "attach-workspace-path", "path": "../secret.txt", "kind": "file" }), &tx).await;
+        r.controller.handle(json!({ "type": "attach-workspace-path", "path": "/etc/passwd", "kind": "file" }), &tx).await;
+        let got = drain(&mut rx).await;
+        let sent: Vec<&Value> = got.iter().filter(|m| m["type"] == "attachments").collect();
+        assert_eq!(sent.len(), 2, "{got:?}");
+        assert_eq!((sent[0]["attachments"][0]["path"].as_str(), sent[0]["attachments"][0]["content"].as_str()), (Some("src/main.rs"), Some("fn main() {}")));
+        assert_eq!((sent[1]["attachments"][0]["kind"].as_str(), sent[1]["attachments"][0]["content"].as_str()), (Some("folder"), Some("main.rs")));
+    }
+
+    #[tokio::test]
+    async fn enhance_prompt_returns_the_rewritten_prompt_or_says_why_it_could_not() {
+        let (base, seen) = crate::agent::run::tests::smart_server(|_| {
+            let (status, text) = text_reply("Fix the login bug: the form must accept e-mail addresses with a plus sign.");
+            (status, text, 0)
+        })
+        .await;
+        let r = rig("enhance", &base);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "enhance-prompt", "content": "repara login" }), &tx).await;
+        let got = drain(&mut rx).await;
+        assert_eq!(got.iter().find(|m| m["type"] == "enhanced-prompt").unwrap()["content"], "Fix the login bug: the form must accept e-mail addresses with a plus sign.");
+        let request = seen.lock().unwrap()[0].clone();
+        assert_eq!(request["messages"][1]["content"], "repara login");
+        // A model that cannot be reached: the page is told.
+        let broken = rig("enhance-broken", "http://127.0.0.1:9/v1");
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        broken.controller.handle(json!({ "type": "enhance-prompt", "content": "repara login" }), &tx2).await;
+        let got = drain(&mut rx2).await;
+        assert!(got.iter().any(|m| m["type"] == "error" && m["message"].as_str().unwrap().starts_with("Could not enhance prompt: ")), "{got:?}");
     }
 }

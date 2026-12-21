@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use anyhow::Result;
+use serde_json::{json, Value};
 
 use crate::controller::{AppContext, Controller};
 
@@ -106,6 +107,39 @@ impl ProjectHub {
         (real.is_dir() && real.starts_with(&real_root)).then_some(folder)
     }
 
+    /// A path relative to the projects root, refusing anything that leaves it (also through links).
+    pub fn resolve_in_root(&self, relative: &str) -> Option<PathBuf> {
+        if relative.contains('\0') {
+            return None;
+        }
+        let target = self.root.join(relative.trim_start_matches(['/', '\\']));
+        let real_root = self.root.canonicalize().ok()?;
+        let real = target.canonicalize().ok()?;
+        real.starts_with(&real_root).then_some(real)
+    }
+
+    /// The answer to a page's `list-dir`: the entries of a folder under the projects root, folders first.
+    pub fn list_dir(&self, request_id: &str, relative: &str) -> Value {
+        let Some(folder) = self.resolve_in_root(relative) else {
+            return json!({ "type": "list-dir-result", "requestId": request_id, "path": relative, "entries": [], "error": "Outside the projects folder." });
+        };
+        let real_root = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+        let shown = folder.strip_prefix(&real_root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        match std::fs::read_dir(&folder) {
+            Ok(read) => {
+                let mut entries: Vec<(String, bool)> = read
+                    .filter_map(|e| e.ok())
+                    .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir()))
+                    .filter(|(name, _)| name != TRASH_FOLDER && name != ".git")
+                    .collect();
+                entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+                entries.truncate(2000);
+                json!({ "type": "list-dir-result", "requestId": request_id, "path": shown, "entries": entries.into_iter().map(|(name, dir)| json!({ "name": name, "dir": dir })).collect::<Vec<_>>() })
+            }
+            Err(error) => json!({ "type": "list-dir-result", "requestId": request_id, "path": shown, "entries": [], "error": error.to_string() }),
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -199,6 +233,41 @@ impl ProjectHub {
             controller.stop_all();
         }
         std::fs::rename(&folder, &target).map_err(|e| ProjectError::plain(&e.to_string()))
+    }
+
+    /// Every project's conversations that match a query (the projects page's search).
+    pub fn search_history(&self, query: &str) -> Value {
+        match self.context.get() {
+            Some(ctx) => crate::controller::search_conversations(ctx, None, query),
+            None => json!({ "results": [], "projects": [] }),
+        }
+    }
+
+    /// Deletes the saved conversations of a project (never its files). Refused while an agent works there.
+    pub fn delete_history(&self, workspace_id: &str) -> Result<(), String> {
+        if workspace_id.len() != 16 || !workspace_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err("Not a project id.".into());
+        }
+        let live = self.controllers.lock().unwrap().iter().find(|(_, c)| c.workspace_id() == workspace_id).map(|(name, _)| name.clone());
+        if let Some(name) = &live {
+            if self.is_working(name) {
+                return Err("An agent is still working in that project. Stop it first, then delete the project.".into());
+            }
+            self.controllers.lock().unwrap().remove(name);
+        }
+        if let Some(ctx) = self.context.get() {
+            crate::controller::delete_stored_conversations(ctx, workspace_id);
+        }
+        self.refresh_project_lists();
+        Ok(())
+    }
+
+    /// Opens a conversation of a project (the next page that shows the project starts on it).
+    pub fn select_conversation(&self, name: &str, conversation: &str) -> bool {
+        let Some(controller) = self.controller(name) else { return false };
+        self.set_hidden(name, false);
+        controller.select_conversation(conversation);
+        true
     }
 
     /// Empties trash entries older than a week.

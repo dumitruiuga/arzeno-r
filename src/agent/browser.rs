@@ -212,6 +212,8 @@ pub struct BrowserSession {
     child: tokio::sync::Mutex<Option<tokio::process::Child>>,
     /// Screencast frames of the live view: (CDP session id, the event's params).
     frames: tokio::sync::broadcast::Sender<(String, Value)>,
+    /// What the element picker sends back when the user clicks: (CDP session id, the JSON text), or a cancel.
+    picks: tokio::sync::broadcast::Sender<(String, String)>,
 }
 
 fn scripts() -> &'static HashMap<String, String> {
@@ -311,13 +313,78 @@ type Located = Value;
 
 impl BrowserSession {
     pub fn new(options: BrowserOptions) -> Arc<Self> {
-        Arc::new(Self { options, state: Arc::default(), connection: tokio::sync::Mutex::new(None), child: tokio::sync::Mutex::new(None), frames: tokio::sync::broadcast::channel(8).0 })
+        Arc::new(Self { options, state: Arc::default(), connection: tokio::sync::Mutex::new(None), child: tokio::sync::Mutex::new(None), frames: tokio::sync::broadcast::channel(8).0, picks: tokio::sync::broadcast::channel(4).0 })
     }
 
     /// Host of the active tab, for approval scopes ("clicks on example.com").
     pub fn active_host(&self) -> String {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.as_ref().and_then(|id| state.tabs.iter().find(|t| &t.target_id == id)).and_then(|t| reqwest::Url::parse(&t.url).ok()).and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    // ----- Picking an element in the page -----
+
+    /// URL of the tab the agent and the picker use (starts the browser when it is not running).
+    pub async fn active_url(&self) -> Result<String, String> {
+        let (_, target, _) = self.active().await?;
+        Ok(self.with_tab(&target, |t| t.url.clone()).unwrap_or_default())
+    }
+
+    /// Opens the browser (starting it when needed), optionally on an address, and brings it to the front.
+    pub async fn show(&self, url: Option<&str>) -> Result<String, String> {
+        if let Some(url) = url.map(str::trim).filter(|u| !u.is_empty()) {
+            self.navigate(&normalize_url(url)).await?;
+        }
+        let (connection, target, session) = self.active().await?;
+        let _ = connection.send("Page.bringToFront", json!({}), Some(&session), Duration::from_secs(10)).await;
+        Ok(self.with_tab(&target, |t| t.url.clone()).unwrap_or_default())
+    }
+
+    /// The user points at an element in the browser: the description of it (selector, text, HTML, styles, a screenshot),
+    /// or None when they press Escape, cancel, or wait too long.
+    pub async fn pick_element(&self, cancel: &tokio_util::sync::CancellationToken, timeout: Duration) -> Result<Option<Value>, String> {
+        let (connection, active_target, session) = self.active().await?;
+        let _ = connection.send("Page.bringToFront", json!({}), Some(&session), Duration::from_secs(10)).await;
+        // Every open tab gets the picker, so the user can pick in whichever tab they are looking at.
+        let targets: Vec<(String, String)> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.tabs.iter().filter(|t| t.target_id == active_target || !regex::Regex::new(r"(?i)^(chrome|edge|about|devtools):").unwrap().is_match(&t.url)).map(|t| (t.target_id.clone(), t.url.clone())).collect()
+        };
+        let mut sessions = Vec::new();
+        for (target, _) in &targets {
+            if let Ok(tab_session) = self.session(&connection, target).await {
+                sessions.push(tab_session);
+            }
+        }
+        let mut picks = self.picks.subscribe();
+        for tab_session in &sessions {
+            let _ = connection.send("Runtime.evaluate", json!({ "expression": scripts()["picker"] }), Some(tab_session), Duration::from_secs(10)).await;
+        }
+        let outcome = tokio::select! {
+            picked = picks.recv() => picked.ok(),
+            _ = cancel.cancelled() => None,
+            _ = tokio::time::sleep(timeout) => None,
+        };
+        for tab_session in &sessions {
+            let _ = connection.send("Runtime.evaluate", json!({ "expression": scripts()["stop_picker"] }), Some(tab_session), Duration::from_secs(10)).await;
+        }
+        let Some((from_session, payload)) = outcome else { return Ok(None) };
+        let mut picked: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+        if picked["cancelled"] == json!(true) {
+            return Ok(None);
+        }
+        // The tab the user clicked in becomes the active one.
+        let clicked = self.state.lock().unwrap_or_else(|e| e.into_inner()).tabs.iter().find(|t| t.session_id.as_deref() == Some(from_session.as_str())).map(|t| t.target_id.clone());
+        if let Some(target) = clicked {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).active = Some(target);
+        }
+        if let Some(selector) = picked["selector"].as_str().map(str::to_string) {
+            // The element may have gone; the description is still useful.
+            if let Ok((data_url, _)) = self.screenshot(false, Some(&Target { selector: Some(selector), ..Default::default() }), false, None).await {
+                picked["screenshot"] = json!(data_url);
+            }
+        }
+        Ok(Some(picked))
     }
 
     // ----- The live view (the page's Browser tab) -----
@@ -397,9 +464,14 @@ impl BrowserSession {
         }
         let (state, state_for_close) = (self.state.clone(), self.state.clone());
         let frames = self.frames.clone();
+        let picks = self.picks.clone();
         let connection = Cdp::connect(
             &url.unwrap(),
             move |method, params, session| {
+                if method == "Runtime.bindingCalled" && params["name"] == "__arzenoPick" {
+                    let _ = picks.send((session.unwrap_or_default().to_string(), params["payload"].as_str().unwrap_or("").to_string()));
+                    return None;
+                }
                 if method == "Page.screencastFrame" {
                     let _ = frames.send((session.unwrap_or_default().to_string(), params.clone()));
                     return None;
@@ -459,6 +531,7 @@ impl BrowserSession {
         for method in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
             let _ = connection.send(method, json!({}), Some(&session), Duration::from_secs(30)).await;
         }
+        let _ = connection.send("Runtime.addBinding", json!({ "name": "__arzenoPick" }), Some(&session), Duration::from_secs(30)).await;
         if effects_on() {
             // The "Arzeno controls this tab" frame: on the current page now, and on every page this tab loads later.
             let _ = connection.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": scripts()["frame_boot"] }), Some(&session), Duration::from_secs(30)).await;
@@ -1669,6 +1742,30 @@ pub(crate) mod tests {
         let shot = run_action(&browser, &json!({ "action": "screenshot" }), &[]).await;
         assert!(shot.success, "{:?}", shot.error);
         assert_eq!(probe("document.getElementById('__arzeno_frame').style.visibility").await, "visible");
+        browser.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_user_can_point_at_an_element_and_it_is_described_with_a_screenshot() {
+        let Some(browser) = headless_session("pick") else { return };
+        let page = "data:text/html,<h1>Titlu</h1><button id=buy class=primary data-x=1>Cumpara acum</button>";
+        assert!(run_action(&browser, &json!({ "action": "open", "url": page }), &[]).await.success);
+        let waiting = { let b = browser.clone(); tokio::spawn(async move { b.pick_element(&tokio_util::sync::CancellationToken::new(), Duration::from_secs(30)).await }) };
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        // The user clicks on the button in the live view: the click reaches the page's picker.
+        let click = run_action(&browser, &json!({ "action": "click", "selector": "#buy" }), &[]).await;
+        assert!(click.success, "{:?}", click.error);
+        let picked = waiting.await.unwrap().unwrap().expect("an element was picked");
+        assert_eq!((picked["tag"].as_str(), picked["selector"].as_str(), picked["text"].as_str()), (Some("button"), Some("#buy"), Some("Cumpara acum")), "{picked}");
+        assert_eq!(picked["attributes"]["data-x"], "1");
+        assert!(picked["screenshot"].as_str().unwrap_or("").starts_with("data:image/"), "an image of the element");
+        // Cancel: nothing is picked and the picker is gone.
+        let token = tokio_util::sync::CancellationToken::new();
+        let cancelled = { let (b, t) = (browser.clone(), token.clone()); tokio::spawn(async move { b.pick_element(&t, Duration::from_secs(30)).await }) };
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        token.cancel();
+        assert!(cancelled.await.unwrap().unwrap().is_none());
+        assert_eq!(run_action(&browser, &json!({ "action": "evaluate", "script": "String(window.__arzenoPickerActive)" }), &[]).await.output, "false");
         browser.close().await;
     }
 }

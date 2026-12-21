@@ -10,6 +10,7 @@ pub mod file_service;
 pub mod git;
 pub mod http;
 pub mod project_hub;
+pub mod user_shell;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -216,6 +217,9 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/auth/password", post(change_password))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/{name}", delete(trash_project))
+        .route("/api/search", get(search_history))
+        .route("/api/history/delete", post(delete_history))
+        .route("/api/projects/{name}/conversation", post(select_conversation))
         .route("/api/projects/{name}/trust", post(project_trust))
         .route("/api/projects/{name}/visibility", post(project_visibility))
         .route("/api/projects/{name}/tree", get(file_tree))
@@ -606,6 +610,27 @@ async fn project_trust(State(state): State<ServerState>, Path(name): Path<String
     let body = json_body(&headers, &body)?;
     let trusted = body.get("trusted") != Some(&Value::Bool(false));
     state.hub.set_trusted(&percent_decode_path(&name).unwrap_or(name), trusted);
+    Ok(json_response(StatusCode::OK, json!({ "ok": true })))
+}
+
+async fn search_history(State(state): State<ServerState>, Query(query): Query<std::collections::HashMap<String, String>>) -> Result<Response, ApiError> {
+    let q: String = query.get("q").cloned().unwrap_or_default().chars().take(200).collect();
+    Ok(json_response(StatusCode::OK, state.hub.search_history(&q)))
+}
+
+async fn delete_history(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    let body = json_body(&headers, &body)?;
+    let id = body.get("workspaceId").and_then(Value::as_str).unwrap_or("");
+    state.hub.delete_history(id).map_err(|e| ApiError::new(400, e))?;
+    Ok(json_response(StatusCode::OK, json!({ "ok": true })))
+}
+
+async fn select_conversation(State(state): State<ServerState>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    let body = json_body(&headers, &body)?;
+    let name = percent_decode_path(&name).unwrap_or(name);
+    if !state.hub.select_conversation(&name, body.get("conversationId").and_then(Value::as_str).unwrap_or("")) {
+        return Err(ApiError::new(404, format!("There is no project named {name}.")));
+    }
     Ok(json_response(StatusCode::OK, json!({ "ok": true })))
 }
 
@@ -1065,6 +1090,9 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
         });
     }
 
+    // The shell of this page's Shell view, started when it asks for one.
+    let shell: Arc<tokio::sync::Mutex<Option<user_shell::UserShell>>> = Arc::default();
+
     let mut session_check = tokio::time::interval(SESSION_CHECK);
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut alive = true;
@@ -1083,6 +1111,43 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
                     Some("srv") => {
                         let msg = value.get("msg").cloned().unwrap_or(Value::Null);
                         match msg["type"].as_str() {
+                            Some("list-dir") => {
+                                let answer = state.hub.list_dir(msg["requestId"].as_str().unwrap_or(""), msg["path"].as_str().unwrap_or(""));
+                                let _ = watch_tx.send(answer).await;
+                            }
+                            Some("shell-open") if std::env::var("ARZENO_DISABLE_SHELL").map(|v| v == "1").unwrap_or(false) => {
+                                let _ = watch_tx.send(json!({ "type": "shell-exit", "code": null, "message": "The shell is turned off on this server (ARZENO_DISABLE_SHELL=1)." })).await;
+                            }
+                            Some("shell-open") => {
+                                let mut slot = shell.lock().await;
+                                if slot.is_none() {
+                                    match state.hub.project_path(&project) {
+                                        Some(folder) => {
+                                            let env = crate::config::agent_environment(&state.config.agent_home, &state.config.agent_temp);
+                                            match user_shell::UserShell::start(&folder, &env, watch_tx.clone()) {
+                                                Ok(started) => *slot = Some(started),
+                                                Err(error) => { let _ = watch_tx.send(json!({ "type": "shell-exit", "code": null, "message": error })).await; }
+                                            }
+                                        }
+                                        None => { let _ = watch_tx.send(json!({ "type": "shell-exit", "code": null, "message": "That project does not exist." })).await; }
+                                    }
+                                }
+                            }
+                            Some("shell-input") => {
+                                if let Some(open) = shell.lock().await.as_ref() {
+                                    open.write(msg["data"].as_str().unwrap_or("")).await;
+                                }
+                            }
+                            Some("shell-interrupt") => {
+                                if let Some(open) = shell.lock().await.as_ref() {
+                                    open.interrupt().await;
+                                }
+                            }
+                            Some("shell-close") => {
+                                if let Some(open) = shell.lock().await.take() {
+                                    open.close();
+                                }
+                            }
                             Some("browser-watch") => {
                                 let (stream, tx, on) = (state.browser_stream(), watch_tx.clone(), msg["on"] == json!(true));
                                 tokio::spawn(async move { stream.watch(watcher, tx, on).await });
@@ -1117,7 +1182,7 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
                         let msg = value.get("msg").cloned().unwrap_or(Value::Null);
                         if let Some(controller) = controller.clone() {
                             // Slow requests (a model test, compressing) must not hold up the next message.
-                            let slow = matches!(msg.get("type").and_then(Value::as_str), Some("message-action" | "test-provider" | "list-provider-models" | "compress-context" | "search-store" | "install-store-item" | "check-store-update" | "update-store-item"));
+                            let slow = matches!(msg.get("type").and_then(Value::as_str), Some("message-action" | "browser-open" | "browser-pick" | "pick-files" | "pick-folder" | "enhance-prompt" | "test-provider" | "list-provider-models" | "compress-context" | "search-store" | "install-store-item" | "check-store-update" | "update-store-item"));
                             if slow {
                                 let reply = reply.clone();
                                 tokio::spawn(async move { controller.handle(msg, &reply).await });
@@ -1143,6 +1208,9 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
                 }
             }
         }
+    }
+    if let Some(open) = shell.lock().await.take() {
+        open.close();
     }
     if state.browser.get().is_some() {
         let stream = state.browser_stream();
@@ -1177,6 +1245,8 @@ pub fn open(config: ServerConfig, scrypt: ScryptParams) -> Result<(ServerState, 
         projects: Box::new(move || names.project_names().into_iter().filter_map(|n| names.project_path(&n).map(|path| (n, path))).collect()),
         trusted: Box::new(move |name| trust.is_trusted(name)),
         hide: { let hub = hub.clone(); Box::new(move |name| hub.set_hidden(name, true)) },
+        resolve_in_root: { let hub = hub.clone(); Box::new(move |relative| hub.resolve_in_root(relative)) },
+        delete_history: { let hub = hub.clone(); Box::new(move |id: &str, _path: Option<String>| { let (hub, id) = (hub.clone(), id.to_string()); Box::pin(async move { hub.delete_history(&id) }) }) },
         hidden: { let hub = hub.clone(); Box::new(move |name| hub.is_hidden(name)) },
         working: { let hub = hub.clone(); Box::new(move |name| hub.is_working(name)) },
         refresh_projects: { let hub = hub.clone(); Box::new(move || hub.refresh_project_lists()) },

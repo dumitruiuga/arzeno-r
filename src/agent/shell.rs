@@ -195,6 +195,29 @@ pub(crate) fn build_command(command: &str, cwd: &Path, env: &[(String, String)])
     cmd
 }
 
+/// A shell that reads commands from its stdin and stays alive (the page's Shell view): the cwd, variables and the like
+/// persist between commands. No terminal: programs that take over the screen do not work.
+pub fn interactive_command(cwd: &Path, env: &[(String, String)]) -> Command {
+    let shell = resolve_shell();
+    let mut cmd = Command::new(&shell.program);
+    if cfg!(windows) {
+        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"]);
+    } else if shell.program.ends_with("zsh") {
+        cmd.args(["-f", "-s"]);
+    } else {
+        cmd.args(["--norc", "--noprofile", "-s"]);
+    }
+    cmd.current_dir(cwd).env_clear().envs(env.iter().cloned());
+    cmd.env("TERM", "dumb").env("NO_COLOR", "1").env("PS1", "").env("GIT_TERMINAL_PROMPT", "0");
+    cmd.kill_on_drop(true);
+    crate::identity::apply_tokio(&mut cmd);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
 /// Stops a shell and every process it started.
 pub fn kill_tree(pid: u32) {
     #[cfg(windows)]
