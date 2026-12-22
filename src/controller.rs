@@ -359,7 +359,10 @@ impl Controller {
             }
             "delete-conversation" => inner.delete_conversation(&text(&message, "id")),
             "stop-agent" => inner.stop_active(),
-            "compress-context" => inner.compress().await,
+            "compress-context" => {
+                let inner = inner.clone();
+                tokio::spawn(async move { inner.compress().await });
+            }
             "approve" => {
                 if message["scope"] == "session" {
                     if let Some(key) = message["scopeKey"].as_str().filter(|k| !k.is_empty()) {
@@ -885,7 +888,8 @@ impl Inner {
         };
         let mut agent = Agent::new(self.root.clone(), settings, options, self.ctx.shells.clone());
         // The run just started has its prompt in the conversation already: the agent adds it itself.
-        agent.restore(&messages[..messages.len().saturating_sub(1)]);
+        let pending = messages.last().is_some_and(|m| m["role"] == "user");
+        agent.restore(&messages[..messages.len() - usize::from(pending)]);
         agent.guidance = self.guidance_for(conversation);
         self.lives.lock().unwrap().insert(conversation.to_string(), agent.live.clone());
         let agent = Arc::new(tokio::sync::Mutex::new(agent));
@@ -999,6 +1003,7 @@ impl Inner {
         if let Some(run) = self.runs.lock().unwrap().get(&active) {
             run.cancel.cancel();
         }
+        self.cancel_suggestion(&active);
         // Whoever the agent waits for will not answer now.
         let waiting: Vec<(String, Value, String)> = {
             let mut st = self.st.lock().unwrap();
@@ -1034,17 +1039,22 @@ impl Inner {
             return;
         }
         self.cancel_suggestion(&active);
+        // Kept with the suggestions: a new request or Stop ends the summary the same way, and nothing changes.
+        let cancel = CancellationToken::new();
+        self.suggestions.lock().unwrap().insert(active.clone(), cancel.clone());
         let agent = self.agent_for(&active);
         self.emit(json!({ "type": "agent-status", "status": "thinking" }));
-        let budget = {
-            let st = self.st.lock().unwrap();
-            (context_window(&st.settings) / 4).max(2000)
+        self.emit(json!({ "type": "agent-message", "role": "thinking", "content": "Summarizing the conversation (this can take a while on slow models)..." }));
+        let done = agent.lock().await.summarize_history(&cancel).await;
+        let outcome = match &done {
+            Ok(Some(summary)) => {
+                self.emit(json!({ "type": "agent-message", "role": "thinking", "content": format!("Conversation compacted.\n\n{summary}") }));
+                "Context compressed into a summary.".to_string()
+            }
+            Ok(None) => "Context is already compact.".to_string(),
+            Err(error) => format!("The context was left unchanged: {error}"),
         };
-        let done = agent.lock().await.compact_on_request(budget);
-        if let Some(note) = &done {
-            self.emit(json!({ "type": "agent-message", "role": "thinking", "content": note }));
-        }
-        self.emit(json!({ "type": "tool-log", "tool": "context", "content": if done.is_some() { "Context compressed. Recent messages were kept." } else { "Context is already compact." } }));
+        self.emit(json!({ "type": "tool-log", "tool": "context", "content": outcome }));
         self.emit(json!({ "type": "agent-status", "status": "idle" }));
         self.emit(self.context_info());
     }
@@ -1462,7 +1472,7 @@ impl Inner {
         for rule in settings["permissionRules"].as_array().into_iter().flatten() {
             let tool_ok = rule["tool"].as_str().map(|t| t == "*" || t.eq_ignore_ascii_case(tool)).unwrap_or(false);
             let matcher_ok = match rule["matcher"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
-                Some(m) => matches_rule(m, subject),
+                Some(m) => matches_rule(m, subject) || (rule["decision"] == "deny" && matches_anywhere(m, subject)),
                 None => true,
             };
             if !(tool_ok && matcher_ok) {
@@ -1544,6 +1554,12 @@ fn matches_rule(pattern: &str, subject: &str) -> bool {
         None => format!("(?i)^{}$", pattern.split('*').map(regex::escape).collect::<Vec<_>>().join(".*")),
     };
     regex::Regex::new(&expression).is_ok_and(|r| r.is_match(subject))
+}
+
+/// How deny rules were read before matchers were anchored: found anywhere, as an expression or as plain text.
+/// Kept for deny only, so a rule such as `secret` or `rm\s+-rf` does not silently stop blocking.
+fn matches_anywhere(pattern: &str, subject: &str) -> bool {
+    regex::Regex::new(pattern).map_or_else(|_| subject.contains(pattern), |r| r.is_match(subject))
 }
 
 /// The agent's window to the page while one request runs.
@@ -1950,7 +1966,7 @@ mod tests {
         let mut settings = crate::settings::default_settings();
         settings["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "m", "apiKey": "" }]);
         settings["activeProviderId"] = json!("fake");
-        settings["permissionRules"] = json!([{ "tool": "write_file", "matcher": "secret*", "decision": "deny" }]);
+        settings["permissionRules"] = json!([{ "tool": "write_file", "matcher": "secret", "decision": "deny" }]);
         r.controller.handle(json!({ "type": "settings-change", "settings": settings }), &tx).await;
         r.controller.handle(json!({ "type": "auto-approve-change", "enabled": true }), &tx).await;
         r.controller.handle(json!({ "type": "user-message", "content": "go" }), &tx).await;

@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod browser;
+pub mod compaction;
 pub mod context;
 pub mod exec;
 pub mod hooks;

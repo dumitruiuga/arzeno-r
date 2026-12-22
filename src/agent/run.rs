@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use super::compaction;
 use super::redact::Redactor;
 pub use super::context::{build_user_content, message_tokens, prepare_images, LiveContext};
 pub use super::exec::{format_todos, Executor, ToolResult};
@@ -316,11 +317,49 @@ impl Agent {
         self.compact_with(budget_tokens, drop)
     }
 
-    /// The Compress context button: the user asked, so the oldest steps are dropped whatever the strategy.
-    pub fn compact_on_request(&mut self, budget_tokens: u64) -> Option<String> {
-        let done = self.compact_with(budget_tokens, true);
-        self.publish_history();
-        done
+    /// The Compress context button: the history becomes one message with a summary the model writes and what the user
+    /// asked, verbatim. Unchanged (an error, or None) when there is nothing to gain or no usable summary came.
+    pub async fn summarize_history(&mut self, cancel: &CancellationToken) -> Result<Option<String>, String> {
+        if self.history.len() < 2 {
+            return Ok(None);
+        }
+        let provider = active_provider(&self.settings).ok_or("No model is set up.")?;
+        let window = self.learned_window.map(|l| l.min(context_window(&self.settings))).unwrap_or_else(|| context_window(&self.settings));
+        let budget = window.saturating_sub(output_token_budget(window)).max(2000);
+        let source = compaction::source(&self.history, budget);
+        let summary_tokens = (budget * 6 / 100).clamp(1200, 24_000);
+        let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
+        let redactor = self.redactor(&provider);
+        // Streamed like the replies: a long summary then does not run into the idle timeout.
+        let stream = self.settings["streamResponses"] != json!(false);
+        let mut failure = String::new();
+        // One retry with twice the room: a busy server or a cut-off answer should not end it.
+        for attempt in 1..=2u64 {
+            let request = compaction::request(&source, (summary_tokens * attempt).min(32_000));
+            match complete_masked(redactor.as_deref(), &self.client, &provider, &request, stream, idle, cancel, &mut |_| {}).await {
+                Ok(done) => {
+                    let text = done.content.trim();
+                    if matches!(done.stop_reason.as_str(), "length" | "max_tokens") {
+                        failure = "the summary was cut off by the output limit.".into();
+                    } else if text.is_empty() || (source.len() > 6000 && text.len() < 400) {
+                        failure = "the model's summary was too short to replace the conversation.".into();
+                    } else {
+                        let replaced = vec![json!({ "role": "user", "content": compaction::replacement(text, &self.history, &self.executor.todos(), budget) })];
+                        let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
+                        if total(&replaced) >= total(&self.history) {
+                            return Ok(None);
+                        }
+                        self.history = replaced;
+                        self.call_counts.clear();
+                        self.publish_history();
+                        return Ok(Some(text.to_string()));
+                    }
+                }
+                Err(ProviderError::Cancelled) => return Err("stopped.".into()),
+                Err(error) => failure = error.to_string(),
+            }
+        }
+        Err(failure)
     }
 
     fn compact_with(&mut self, budget_tokens: u64, drop: bool) -> Option<String> {
@@ -1654,6 +1693,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn compress_context_replaces_the_history_with_a_summary_and_the_requests() {
+        let summary = "1. Primary request: keep the notes. ".repeat(20);
+        let (base, _) = fake_server(vec![text_reply("done"), text_reply(&summary)]).await;
+        let (mut agent, _) = agent_for(&base, "summary");
+        run(&mut agent, &Recorder::default(), &format!("remember {}", "the long notes ".repeat(600)), "agent").await;
+        let written = agent.summarize_history(&CancellationToken::new()).await.unwrap().unwrap();
+        assert!(written.starts_with("1. Primary request"));
+        assert_eq!(agent.history().len(), 1);
+        let content = agent.history()[0]["content"].as_str().unwrap();
+        assert!(content.contains("1. Primary request") && content.contains("remember the long notes"), "{content}");
+    }
+
+    #[tokio::test]
+    async fn compress_context_leaves_the_history_when_no_usable_summary_comes() {
+        let (base, _) = fake_server(vec![text_reply("done"), text_reply(""), text_reply("")]).await;
+        let (mut agent, _) = agent_for(&base, "summary-failed");
+        run(&mut agent, &Recorder::default(), "go", "agent").await;
+        let before = agent.history().to_vec();
+        assert!(agent.summarize_history(&CancellationToken::new()).await.is_err());
+        assert_eq!(agent.history(), &before[..]);
+    }
+
+    #[tokio::test]
     async fn too_many_failures_end_the_run_with_a_final_answer() {
         let bad = || tool_reply(vec![("c", "read_file", json!({ "file_path": "missing.txt" }))]);
         let mut script: Vec<(u16, String)> = Vec::new();
@@ -1800,7 +1862,7 @@ pub(crate) mod tests {
         settings["keepRecentMessages"] = json!(4);
         let mut agent = build(settings);
         fill(&mut agent);
-        agent.compact_on_request(4500).unwrap();
+        agent.compact(4500);
         let tools = agent.history.iter().filter(|m| m["role"] == "tool").count();
         assert!(tools >= 4, "at least keepRecentMessages results stay whole");
 
