@@ -96,6 +96,8 @@ struct Inner {
     /// Stops the element pick in progress (the chat's Cancel button).
     pick_cancel: Mutex<Option<CancellationToken>>,
     runs: Mutex<HashMap<String, Run>>,
+    /// Stops the next-prompt suggestion still being written for a conversation: it holds the agent of that conversation.
+    suggestions: Mutex<HashMap<String, CancellationToken>>,
     guidance: Mutex<HashMap<String, Arc<Mutex<Vec<String>>>>>,
     /// The settings the MCP servers were started with, and the servers.
     mcp: tokio::sync::Mutex<(Value, Option<Arc<crate::agent::mcp::McpBridge>>)>,
@@ -241,7 +243,7 @@ impl Controller {
         let mode = ctx.state.get::<String>("arzeno.selectedMode").unwrap_or_else(|| "agent".into());
         let (events, _) = broadcast::channel(1024);
         let st = St { auto_approve: settings["autoApproveTools"] == json!(true), settings, conversations, active, mode, status: "idle".into(), skip_all: false, session_allows: HashSet::new(), draft: (String::new(), json!([])), pending_prompts: Vec::new() };
-        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), lives: Mutex::new(HashMap::new()), last_stream_context: Mutex::new(std::time::Instant::now()), pick_cancel: Mutex::new(None), runs: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
+        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), lives: Mutex::new(HashMap::new()), last_stream_context: Mutex::new(std::time::Instant::now()), pick_cancel: Mutex::new(None), runs: Mutex::new(HashMap::new()), suggestions: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -298,7 +300,7 @@ impl Controller {
             }
         });
         let runs: Vec<CancellationToken> = self.inner.runs.lock().unwrap().values().map(|r| r.cancel.clone()).collect();
-        for token in runs {
+        for token in runs.into_iter().chain(self.inner.suggestions.lock().unwrap().values().cloned()) {
             token.cancel();
         }
         self.inner.ctx.shells.kill_owned(&self.inner.workspace_id);
@@ -795,6 +797,7 @@ impl Inner {
                 st.active = text(st.conversations.last().unwrap(), "id");
             }
         }
+        self.cancel_suggestion(id);
         self.agents.lock().unwrap().remove(id);
         self.persist();
         for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
@@ -896,6 +899,8 @@ impl Inner {
         }
         let index = self.with_conversation(&conversation, |c| c["messages"].as_array().map(Vec::len).unwrap_or(0)).unwrap_or(0);
         self.push_message(&conversation, user);
+        // A new request does not wait behind a suggestion still being written.
+        self.cancel_suggestion(&conversation);
         let cancel = CancellationToken::new();
         self.runs.lock().unwrap().insert(conversation.clone(), Run { cancel: cancel.clone(), started_at: now_ms(), message_index: index });
         self.persist();
@@ -924,9 +929,24 @@ impl Inner {
                 agent.run(&content, &mode, &attachments, &specialist, &host, &cancel).await;
             }
             // Whatever way the run ended, it is over: the page must not keep showing work.
+            // Registered before the run is removed, so the next request always finds it.
+            let suggestion = CancellationToken::new();
+            me.suggestions.lock().unwrap().insert(conversation.clone(), suggestion.clone());
             me.runs.lock().unwrap().remove(&conversation);
             me.finish_run(&conversation);
+            let next = agent.lock().await.next_prompt_request();
+            let Some(next) = next else { return };
+            let suggestions = next.ask(&suggestion).await;
+            if !suggestions.is_empty() && !suggestion.is_cancelled() && me.active_id() == conversation {
+                me.emit(json!({ "type": "prompt-suggestion", "suggestions": suggestions }));
+            }
         });
+    }
+
+    fn cancel_suggestion(&self, conversation: &str) {
+        if let Some(token) = self.suggestions.lock().unwrap().remove(conversation) {
+            token.cancel();
+        }
     }
 
     fn finish_run(&self, conversation: &str) {
@@ -987,6 +1007,7 @@ impl Inner {
         if self.runs.lock().unwrap().contains_key(&active) {
             return;
         }
+        self.cancel_suggestion(&active);
         let agent = self.agent_for(&active);
         self.emit(json!({ "type": "agent-status", "status": "thinking" }));
         let budget = {
@@ -1160,6 +1181,7 @@ impl Inner {
     }
 
     fn after_edit(&self, conversation: &str) {
+        self.cancel_suggestion(conversation);
         self.agents.lock().unwrap().remove(conversation);
         self.persist();
         for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
@@ -1658,7 +1680,7 @@ impl Host for RunHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::run::tests::{fake_server, text_reply, tool_reply};
+    use crate::agent::run::tests::{fake_server, smart_server, text_reply, tool_reply};
     use crate::secrets::Secrets;
 
     struct Rig {
@@ -1760,6 +1782,22 @@ mod tests {
         let list = got.iter().find(|m| m["type"] == "conversation-list").unwrap();
         assert_eq!(list["conversations"].as_array().unwrap().len(), 1);
         assert_eq!(list["conversations"][0]["title"], "New conversation");
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_is_followed_by_next_prompt_suggestions() {
+        let (base, _) = smart_server(|body| {
+            let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("").to_string();
+            let reply = if last.contains("Predict what the user will type next") { text_reply("run the tests") } else { text_reply("Done.") };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let mut r = rig("suggestions", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "user-message", "content": "hello", "mode": "agent" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "prompt-suggestion").await;
+        assert_eq!(got.last().unwrap()["suggestions"], json!(["run the tests"]));
     }
 
     #[tokio::test]

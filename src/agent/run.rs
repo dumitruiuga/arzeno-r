@@ -69,6 +69,33 @@ pub struct Agent {
     learned_window: Option<u64>,
     /// What the model receives, readable without the agent (see `LiveContext`).
     pub live: Arc<Mutex<LiveContext>>,
+    /// The system prompt and tools of the last request, kept when the run ended with its answer and nothing else is
+    /// going to run after it: what a next-prompt suggestion starts with.
+    settled: Option<(String, Vec<Value>)>,
+}
+
+/// Added after the finished conversation to ask for the (at most two) most likely next requests.
+const NEXT_PROMPT_INSTRUCTION: &str = "<system-reminder>The request above is finished. Do not continue the work and do not call any tool. Predict what the user will type next: reply with TWO short follow-up requests (at most 12 words each), written as the user would write them, in the language the user has been using. Make them different directions (for example one refining the work just done, one a new step). One per line: no numbering, no quotes, no preamble, no explanation. If only one natural follow-up exists, return one line; if none, return nothing. Think as little as possible.</system-reminder>";
+/// Output limit of the suggestion: two short lines, with room for a model that thinks first.
+const SUGGESTION_MAX_TOKENS: u64 = 1500;
+
+fn parse_suggestions(reply: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for line in reply.lines() {
+        let mut line = line.trim();
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && line[digits..].starts_with(['.', ')']) {
+            line = &line[digits + 1..];
+        } else {
+            line = line.strip_prefix(['-', '*', '\u{2022}']).unwrap_or(line);
+        }
+        let line = line.trim().trim_matches(['"', '\'', '`']).trim();
+        if !line.is_empty() && line.chars().count() <= 200 && !found.iter().any(|f| f == line) {
+            found.push(line.to_string());
+        }
+    }
+    found.truncate(2);
+    found
 }
 
 /// One question to the active model, answered in text (no tools): the helper calls such as "Enhance prompt".
@@ -86,10 +113,28 @@ pub async fn ask_model(settings: &Value, system: &str, user: &str, temperature: 
     Some(done.content.trim().to_string()).filter(|s| !s.is_empty()).ok_or_else(|| "The model returned an empty answer.".to_string())
 }
 
+pub struct NextPrompt {
+    client: reqwest::Client,
+    provider: crate::settings::ProviderConfig,
+    request: ChatRequest,
+    stream: bool,
+    idle: Duration,
+}
+
+impl NextPrompt {
+    /// At most two suggestions; none when cancelled or when the server fails.
+    pub async fn ask(self, cancel: &CancellationToken) -> Vec<String> {
+        match complete(&self.client, &self.provider, &self.request, self.stream, self.idle, cancel, &mut |_| {}).await {
+            Ok(done) => parse_suggestions(&done.content),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
 impl Agent {
     pub fn new(root: PathBuf, settings: Value, options: AgentOptions, shells: super::shell::BackgroundShells) -> Self {
         let exec_options = super::exec::ExecOptions { env: options.env.clone(), shell_owner: options.shell_owner.clone(), shells: shells.clone(), web: options.web.clone(), skills: super::exec::SkillsConfig { trusted: options.trusted, home: options.home.clone(), store: options.store.clone() } };
-        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), state_generation: 0, guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default() };
+        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), state_generation: 0, guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default(), settled: None };
         agent.executor.set_settings(agent.settings.clone());
         agent
     }
@@ -295,11 +340,35 @@ impl Agent {
         }
     }
 
+    /// The request for the user's likely next requests, after a finished run; None when there is nothing to suggest
+    /// for. It is the conversation exactly as the run sent it (same system prompt, tools and reasoning level) plus one
+    /// instruction, so a local server reuses its prompt cache instead of losing it to an unrelated prompt. Neither the
+    /// instruction nor the reply is kept. Asked without holding the agent, which stays free meanwhile.
+    pub fn next_prompt_request(&self) -> Option<NextPrompt> {
+        let (system, tools) = self.settled.as_ref()?;
+        let provider = active_provider(&self.settings)?;
+        let mut messages = vec![json!({ "role": "system", "content": system })];
+        messages.extend(self.history.iter().cloned());
+        messages.push(json!({ "role": "user", "content": NEXT_PROMPT_INSTRUCTION }));
+        let window = self.learned_window.map(|l| l.min(context_window(&self.settings))).unwrap_or_else(|| context_window(&self.settings));
+        let request = ChatRequest {
+            messages,
+            tools: tools.clone(),
+            temperature: self.settings["temperature"].as_f64(),
+            max_tokens: Some(output_token_budget(window).min(SUGGESTION_MAX_TOKENS)),
+            reasoning: self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string),
+        };
+        let stream = self.settings["streamResponses"] != json!(false);
+        let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
+        Some(NextPrompt { client: self.client.clone(), provider, request, stream, idle })
+    }
+
     fn publish_history(&self) {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).history = self.history.clone();
     }
 
     async fn run_inner(&mut self, prompt: &str, mode: &str, attachments: &[Value], specialist: &str, host: &dyn Host, cancel: &CancellationToken) {
+        self.settled = None;
         self.call_counts.clear();
         self.state_generation = 0;
         self.history.push(json!({ "role": "user", "content": build_user_content(prompt, attachments) }));
@@ -337,6 +406,8 @@ impl Agent {
         };
         let (mut failures, mut empty_nudges, mut length_recoveries) = (0u32, 0u32, 0u32);
         let mut forced_answer = String::new();
+        let mut forced_retried = false;
+        let mut last_prompt: (String, Vec<Value>);
         let mut repeat_strikes = 0u32;
         host.status("thinking");
 
@@ -358,7 +429,10 @@ impl Agent {
             }
             let forcing = !forced_answer.is_empty();
             if forcing {
-                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{forced_answer} Do not call any tool. Answer now with what you have found or done so far, say what is unfinished, and what the user can do next.</system-reminder>") }));
+                let reminder = json!({ "role": "user", "content": format!("<system-reminder>{forced_answer} Do not call any tool. Answer now with what you have found or done so far, say what is unfinished, and what the user can do next.</system-reminder>") });
+                if self.history.last() != Some(&reminder) {
+                    self.history.push(reminder);
+                }
             }
             step += 1;
             // Tools found with tool_search, and a mode that changed, show up from the next request on.
@@ -373,7 +447,11 @@ impl Agent {
             let window = self.learned_window.map(|l| l.min(context_window(&self.settings))).unwrap_or_else(|| context_window(&self.settings));
             let threshold = self.settings["contextCompactionThreshold"].as_f64().unwrap_or(0.75) * squeeze;
             let output_budget = output_token_budget(window);
-            let tool_tokens = if forcing { 0 } else { estimate_tokens(&Value::Array(tools.clone()).to_string()) };
+            // A forced answer keeps the tools in the request even though they may not be called: dropping them changes the
+            // start of the prompt, and the server then reads the whole conversation again. They are dropped only when the
+            // server has already refused the request as too long.
+            let drop_tools = forcing && overflow_rounds > 0;
+            let tool_tokens = if drop_tools { 0 } else { estimate_tokens(&Value::Array(tools.clone()).to_string()) };
             let allowance = ((window as f64 * threshold) as u64).saturating_sub(estimate_tokens(&system) + tool_tokens + output_budget);
             // Compaction rewrites messages already sent to the model, which invalidates its prefix cache: it runs only
             // when the server refused the request as too long (overflow), never on a round that fits.
@@ -394,7 +472,7 @@ impl Agent {
             messages.extend(self.history.iter().cloned());
             let request = ChatRequest {
                 messages,
-                tools: if forcing { Vec::new() } else { tools.clone() },
+                tools: if drop_tools { Vec::new() } else { tools.clone() },
                 temperature: self.settings["temperature"].as_f64(),
                 max_tokens: Some(output_budget),
                 reasoning: self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string),
@@ -402,7 +480,7 @@ impl Agent {
             if self.options.subagent.is_none() {
                 let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
                 live.system = system.clone();
-                live.tool_names = if forcing { Vec::new() } else { tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect() };
+                live.tool_names = if drop_tools { Vec::new() } else { tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect() };
                 live.tool_tokens = tool_tokens;
                 live.history = self.history.clone();
                 live.reply.clear();
@@ -411,6 +489,7 @@ impl Agent {
                 drop(live);
                 host.context();
             }
+            last_prompt = (system.clone(), request.tools.clone());
             host.status("thinking");
             let completion = match self.request_model(&request, host, cancel).await {
                 Ok(done) => done,
@@ -484,6 +563,16 @@ impl Agent {
 
             if !has_calls {
                 if forcing {
+                    // With the tools still listed, a model may answer with a call only: it is ignored, and asked once more.
+                    if completion.content.trim().is_empty() {
+                        if !forced_retried {
+                            forced_retried = true;
+                            continue;
+                        }
+                        let fallback = format!("The run was ended ({}) and the model did not give a final answer. See the tool results above; you can ask it to continue.", forced_answer.trim_end_matches('.'));
+                        host.agent_message(&fallback, false, None);
+                        self.history.push(json!({ "role": "assistant", "content": fallback }));
+                    }
                     break;
                 }
                 if completion.content.trim().is_empty() {
@@ -620,6 +709,11 @@ impl Agent {
                 mode = next;
                 host.mode_changed(&mode);
             }
+        }
+        let queued = !self.guidance.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let answered = self.history.last().is_some_and(|m| m["role"] == "assistant");
+        if self.options.subagent.is_none() && answered && !queued && !cancel.is_cancelled() && self.executor.active_goal().is_none() {
+            self.settled = Some(last_prompt);
         }
         host.status("idle");
     }
@@ -1094,8 +1188,13 @@ pub(crate) mod tests {
     }
 
     async fn handler(State(fake): State<Fake>, Json(body): Json<Value>) -> impl IntoResponse {
-        fake.seen.lock().unwrap().push(body);
-        let (status, text) = {
+        let suggestion = body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| m["content"] == super::NEXT_PROMPT_INSTRUCTION);
+        if !suggestion {
+            fake.seen.lock().unwrap().push(body);
+        }
+        let (status, text) = if suggestion {
+            text_reply("")
+        } else {
             let mut replies = fake.replies.lock().unwrap();
             if replies.is_empty() { text_reply("(script ended)") } else { replies.remove(0) }
         };
@@ -1449,6 +1548,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn next_prompt_suggestions_continue_the_same_prompt_and_stay_out_of_the_history() {
+        let (base, seen) = smart_server(|body| {
+            let last = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("").to_string();
+            let reply = if last.contains("Predict what the user will type next") { text_reply("1. run the tests\n- commit the change") } else { text_reply("Renamed alpha.") };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "suggest");
+        assert!(agent.next_prompt_request().is_none(), "nothing before a run");
+        run(&mut agent, &Recorder::default(), "rename alpha", "agent").await;
+        let history = agent.history().to_vec();
+        let suggestions = agent.next_prompt_request().unwrap().ask(&CancellationToken::new()).await;
+        assert_eq!(suggestions, ["run the tests", "commit the change"]);
+        assert_eq!(agent.history(), history);
+        let requests = seen.lock().unwrap().clone();
+        let (first, second) = (requests[0]["messages"].as_array().unwrap(), requests[1]["messages"].as_array().unwrap());
+        assert_eq!(&second[..first.len()], &first[..]);
+        assert_eq!(requests[1]["tools"], requests[0]["tools"]);
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        agent.run("again", "agent", &[], "", &Recorder::default(), &cancel).await;
+        assert!(agent.next_prompt_request().is_none(), "nothing after a stopped run");
+    }
+
+    #[tokio::test]
     async fn too_many_failures_end_the_run_with_a_final_answer() {
         let bad = || tool_reply(vec![("c", "read_file", json!({ "file_path": "missing.txt" }))]);
         let mut script: Vec<(u16, String)> = Vec::new();
@@ -1462,7 +1587,7 @@ pub(crate) mod tests {
         let host = Recorder::default();
         run(&mut agent, &host, "read stuff", "agent").await;
         let last = seen.lock().unwrap().last().unwrap().clone();
-        assert!(last.get("tools").is_none(), "the last request is sent without tools");
+        assert_eq!(last["tools"], seen.lock().unwrap()[0]["tools"], "the tools stay, so the server keeps its prompt cache");
         assert!(last["messages"].to_string().contains("The last 10 tool calls all failed"));
         assert!(host.lines().contains(&"message:I could not find the files.".to_string()));
     }
