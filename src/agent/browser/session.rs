@@ -1,186 +1,54 @@
-//! Port of `agent/browser/*`: the agent's browser. A Chromium-based browser (Chrome, Edge, Brave, Chromium) in its own
-//! window with tabs and its own profile, driven through the DevTools protocol. One session serves the whole process; it
-//! starts on first use and reconnects when the window was closed.
-//!
-//! Left out against the TypeScript version: the animated cursor and frame shown to someone watching, "pick an element"
-//! and the live view (they belong to the web page's browser tab, which is not ported yet).
+//! The session: the browser window, its tabs, and everything the agent does in them.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
-use tokio_tungstenite::tungstenite::Message;
+
+use super::cdp::{Cdp, FollowUp};
+use super::find_browser;
 
 const MAX_CONSOLE: usize = 300;
 const MAX_NETWORK: usize = 400;
 
-// ===== Finding a browser =====
-
-pub fn find_browser() -> Option<(String, PathBuf)> {
-    if let Ok(path) = std::env::var("ARZENO_BROWSER") {
-        let path = PathBuf::from(path);
-        if path.exists() {
-            return Some((path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "browser".into()), path));
-        }
-    }
-    let env = |k: &str| std::env::var(k).ok().map(PathBuf::from);
-    let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
-    if cfg!(windows) {
-        for root in [env("ProgramFiles"), env("ProgramFiles(x86)"), env("LOCALAPPDATA")].into_iter().flatten() {
-            candidates.push(("Chrome", root.join("Google/Chrome/Application/chrome.exe")));
-            candidates.push(("Edge", root.join("Microsoft/Edge/Application/msedge.exe")));
-            candidates.push(("Brave", root.join("BraveSoftware/Brave-Browser/Application/brave.exe")));
-            candidates.push(("Chromium", root.join("Chromium/Application/chrome.exe")));
-        }
-    } else if cfg!(target_os = "macos") {
-        for root in ["/Applications".to_string(), format!("{}/Applications", std::env::var("HOME").unwrap_or_default())] {
-            for (name, app, binary) in [("Chrome", "Google Chrome", "Google Chrome"), ("Edge", "Microsoft Edge", "Microsoft Edge"), ("Brave", "Brave Browser", "Brave Browser"), ("Chromium", "Chromium", "Chromium")] {
-                candidates.push((name, PathBuf::from(format!("{root}/{app}.app/Contents/MacOS/{binary}"))));
-            }
-        }
-    } else {
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-        dirs.extend(["/usr/bin", "/snap/bin", "/usr/local/bin"].iter().map(PathBuf::from));
-        for (name, binary) in [("Chrome", "google-chrome"), ("Chrome", "google-chrome-stable"), ("Chromium", "chromium"), ("Chromium", "chromium-browser"), ("Edge", "microsoft-edge"), ("Edge", "microsoft-edge-stable"), ("Brave", "brave-browser")] {
-            for dir in &dirs {
-                candidates.push((name, dir.join(binary)));
-            }
-        }
-    }
-    candidates.into_iter().find(|(_, path)| path.exists()).map(|(name, path)| (name.to_string(), path))
-}
-
-// ===== DevTools protocol client =====
-
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
-type Sink = futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, Message>;
-
-/// A reply the event handler wants sent (a dialog to accept), without waiting for its answer.
-pub type FollowUp = Option<(String, Value, Option<String>)>;
-
-pub struct Cdp {
-    sink: tokio::sync::Mutex<Sink>,
-    pending: Pending,
-    next: AtomicU64,
-    pub closed: Arc<AtomicBool>,
-}
-
-impl Cdp {
-    async fn connect(url: &str, on_event: impl Fn(&str, &Value, Option<&str>) -> FollowUp + Send + Sync + 'static, on_close: impl Fn() + Send + Sync + 'static) -> Result<Arc<Cdp>, String> {
-        // A screenshot is several megabytes of base64.
-        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(256 << 20)).max_frame_size(Some(256 << 20));
-        let (socket, _) = tokio::time::timeout(Duration::from_secs(8), tokio_tungstenite::connect_async_with_config(url, Some(config), false))
-            .await
-            .map_err(|_| "Timed out connecting to the browser.".to_string())?
-            .map_err(|e| format!("Could not connect to the browser: {e}"))?;
-        let (sink, mut stream) = socket.split();
-        let pending: Pending = Arc::default();
-        let closed = Arc::new(AtomicBool::new(false));
-        let cdp = Arc::new(Cdp { sink: tokio::sync::Mutex::new(sink), pending: pending.clone(), next: AtomicU64::new(1), closed: closed.clone() });
-        let weak = Arc::downgrade(&cdp);
-        tokio::spawn(async move {
-            while let Some(Ok(message)) = stream.next().await {
-                let Message::Text(text) = message else { continue };
-                let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-                if let Some(id) = value["id"].as_u64() {
-                    let outcome = match value.get("error") {
-                        Some(error) => Err(error["message"].as_str().unwrap_or("failed").to_string()),
-                        None => Ok(value["result"].clone()),
-                    };
-                    if let Some(waiting) = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
-                        let _ = waiting.send(outcome);
-                    }
-                } else if let Some(method) = value["method"].as_str() {
-                    if let Some((command, params, session)) = on_event(method, &value["params"], value["sessionId"].as_str()) {
-                        if let Some(cdp) = weak.upgrade() {
-                            tokio::spawn(async move {
-                                let _ = cdp.send(&command, params, session.as_deref(), Duration::from_secs(10)).await;
-                            });
-                        }
-                    }
-                }
-            }
-            closed.store(true, Ordering::SeqCst);
-            for (_, waiting) in pending.lock().unwrap_or_else(|e| e.into_inner()).drain() {
-                let _ = waiting.send(Err("The browser was closed.".into()));
-            }
-            on_close();
-        });
-        Ok(cdp)
-    }
-
-    pub async fn send(&self, method: &str, params: Value, session: Option<&str>, timeout: Duration) -> Result<Value, String> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err("The browser connection is closed.".into());
-        }
-        let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        let mut message = json!({ "id": id, "method": method, "params": params });
-        if let Some(session) = session {
-            message["sessionId"] = json!(session);
-        }
-        if let Err(error) = self.sink.lock().await.send(Message::Text(message.to_string().into())).await {
-            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return Err(format!("The browser connection broke: {error}"));
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result.map_err(|e| format!("{method}: {e}")),
-            Ok(Err(_)) => Err("The browser was closed.".into()),
-            Err(_) => {
-                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                Err(format!("{method} timed out after {}s.", timeout.as_secs()))
-            }
-        }
-    }
-
-    async fn close(&self) {
-        let _ = self.sink.lock().await.close().await;
-    }
-}
-
-// ===== The session =====
-
 #[derive(Debug, Clone)]
-struct ConsoleEntry {
-    level: String,
-    text: String,
-    source: Option<String>,
+pub struct ConsoleEntry {
+    pub level: String,
+    pub text: String,
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct NetworkEntry {
-    id: String,
-    method: String,
-    url: String,
-    kind: String,
-    status: Option<u64>,
-    failed: Option<String>,
+pub struct NetworkEntry {
+    pub id: String,
+    pub method: String,
+    pub url: String,
+    pub kind: String,
+    pub status: Option<u64>,
+    pub failed: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct Tab {
-    target_id: String,
-    url: String,
-    title: String,
-    session_id: Option<String>,
-    console: Vec<ConsoleEntry>,
-    network: Vec<NetworkEntry>,
-    loading: bool,
+pub struct Tab {
+    pub target_id: String,
+    pub url: String,
+    pub title: String,
+    pub session_id: Option<String>,
+    pub console: Vec<ConsoleEntry>,
+    pub network: Vec<NetworkEntry>,
+    pub loading: bool,
     /// Image pixels per CSS pixel of the last screenshot of the visible page: maps coordinates read off it.
-    shot_scale: Option<f64>,
+    pub shot_scale: Option<f64>,
 }
 
 #[derive(Default)]
-struct State {
-    tabs: Vec<Tab>,
-    active: Option<String>,
+pub struct State {
+    pub tabs: Vec<Tab>,
+    pub active: Option<String>,
 }
 
 #[derive(Clone)]
@@ -206,19 +74,19 @@ impl BrowserOptions {
 }
 
 pub struct BrowserSession {
-    options: BrowserOptions,
-    state: Arc<Mutex<State>>,
-    connection: tokio::sync::Mutex<Option<Arc<Cdp>>>,
-    child: tokio::sync::Mutex<Option<tokio::process::Child>>,
+    pub options: BrowserOptions,
+    pub state: Arc<Mutex<State>>,
+    pub connection: tokio::sync::Mutex<Option<Arc<Cdp>>>,
+    pub child: tokio::sync::Mutex<Option<tokio::process::Child>>,
     /// Screencast frames of the live view: (CDP session id, the event's params).
-    frames: tokio::sync::broadcast::Sender<(String, Value)>,
+    pub frames: tokio::sync::broadcast::Sender<(String, Value)>,
     /// What the element picker sends back when the user clicks: (CDP session id, the JSON text), or a cancel.
-    picks: tokio::sync::broadcast::Sender<(String, String)>,
+    pub picks: tokio::sync::broadcast::Sender<(String, String)>,
 }
 
-fn scripts() -> &'static HashMap<String, String> {
+pub fn scripts() -> &'static HashMap<String, String> {
     static SCRIPTS: OnceLock<HashMap<String, String>> = OnceLock::new();
-    SCRIPTS.get_or_init(|| serde_json::from_str(include_str!("browser_scripts.json")).expect("browser_scripts.json is valid"))
+    SCRIPTS.get_or_init(|| serde_json::from_str(include_str!("../browser_scripts.json")).expect("browser_scripts.json is valid"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -229,7 +97,7 @@ pub struct Target {
 }
 
 impl Target {
-    fn json(&self) -> String {
+    pub fn json(&self) -> String {
         let mut value = serde_json::Map::new();
         if let Some(r) = self.reference {
             value.insert("ref".into(), json!(r));
@@ -243,7 +111,7 @@ impl Target {
         Value::Object(value).to_string()
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         match (self.reference, &self.selector, &self.text) {
             (Some(r), _, _) => format!("ref {r}"),
             (_, Some(s), _) => format!("selector {s}"),
@@ -253,7 +121,7 @@ impl Target {
     }
 }
 
-fn script(name: &str, target: Option<&Target>, replacements: &[(&str, String)]) -> String {
+pub fn script(name: &str, target: Option<&Target>, replacements: &[(&str, String)]) -> String {
     let mut text = scripts()[name].clone();
     if let Some(target) = target {
         text = text.replace("{\"selector\":\"__TARGET__\"}", &target.json());
@@ -265,16 +133,16 @@ fn script(name: &str, target: Option<&Target>, replacements: &[(&str, String)]) 
 }
 
 /// The glowing frame and the animations can be turned off with ARZENO_BROWSER_NO_FX=1.
-fn effects_on() -> bool {
+pub fn effects_on() -> bool {
     std::env::var("ARZENO_BROWSER_NO_FX").map(|v| v.is_empty() || v == "0").unwrap_or(true)
 }
 
 /// "Click", "Double-click" or "Right-click", for the caption of the animation.
-fn click_word(double: bool, button: &str) -> &'static str {
+pub fn click_word(double: bool, button: &str) -> &'static str {
     if double { "Double-click" } else if button == "right" { "Right-click" } else { "Click" }
 }
 
-fn shorten(text: &str, max: usize) -> String {
+pub fn shorten(text: &str, max: usize) -> String {
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.chars().count() > max { format!("{}…", clean.chars().take(max - 1).collect::<String>()) } else { clean }
 }
@@ -289,7 +157,7 @@ pub fn normalize_url(url: &str) -> String {
     if local { format!("http://{trimmed}") } else { format!("https://{trimmed}") }
 }
 
-fn key_definition(name: &str) -> Option<(&'static str, &'static str, u32, Option<&'static str>)> {
+pub fn key_definition(name: &str) -> Option<(&'static str, &'static str, u32, Option<&'static str>)> {
     Some(match name.to_lowercase().as_str() {
         "enter" => ("Enter", "Enter", 13, Some("\r")),
         "tab" => ("Tab", "Tab", 9, None),
@@ -310,6 +178,115 @@ fn key_definition(name: &str) -> Option<(&'static str, &'static str, u32, Option
 }
 
 type Located = Value;
+
+fn push_limited<T>(list: &mut Vec<T>, item: T, max: usize) {
+    list.push(item);
+    if list.len() > max {
+        list.remove(0);
+    }
+}
+
+/// What the browser reports: tabs coming and going, and each tab's console, network and dialogs.
+pub fn on_event(state: &Mutex<State>, method: &str, params: &Value, session: Option<&str>) -> FollowUp {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    match method {
+        "Target.targetCreated" | "Target.targetInfoChanged" => {
+            let info = &params["targetInfo"];
+            if info["type"] != "page" {
+                return None;
+            }
+            let id = info["targetId"].as_str().unwrap_or("").to_string();
+            let (url, title) = (info["url"].as_str().unwrap_or("").to_string(), info["title"].as_str().unwrap_or("").to_string());
+            match state.tabs.iter_mut().find(|t| t.target_id == id) {
+                Some(tab) => {
+                    tab.url = url;
+                    tab.title = title;
+                }
+                None => state.tabs.push(Tab { target_id: id, url, title, ..Default::default() }),
+            }
+            return None;
+        }
+        "Target.targetDestroyed" => {
+            let id = params["targetId"].as_str().unwrap_or("");
+            state.tabs.retain(|t| t.target_id != id);
+            if state.active.as_deref() == Some(id) {
+                state.active = state.tabs.last().map(|t| t.target_id.clone());
+            }
+            return None;
+        }
+        _ => {}
+    }
+    let Some(session) = session else { return None };
+    let Some(tab) = state.tabs.iter_mut().find(|t| t.session_id.as_deref() == Some(session)) else { return None };
+    let arg_text = |a: &Value| match &a["value"] {
+        Value::Null => a["description"].as_str().or_else(|| a["type"].as_str()).unwrap_or("").to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match method {
+        "Runtime.consoleAPICalled" => {
+            let text = params["args"].as_array().into_iter().flatten().map(arg_text).collect::<Vec<_>>().join(" ");
+            let frame = &params["stackTrace"]["callFrames"][0];
+            let source = frame["url"].as_str().map(|u| format!("{u}:{}", frame["lineNumber"].as_i64().unwrap_or(0) + 1));
+            let level = if params["type"] == "warning" { "warn".to_string() } else { params["type"].as_str().unwrap_or("log").to_string() };
+            push_limited(&mut tab.console, ConsoleEntry { level, text, source }, MAX_CONSOLE);
+        }
+        "Runtime.exceptionThrown" => {
+            let d = &params["exceptionDetails"];
+            let text = d["exception"]["description"].as_str().or_else(|| d["text"].as_str()).unwrap_or("Uncaught exception").to_string();
+            let source = d["url"].as_str().map(|u| format!("{u}:{}", d["lineNumber"].as_i64().unwrap_or(0) + 1));
+            push_limited(&mut tab.console, ConsoleEntry { level: "exception".into(), text, source }, MAX_CONSOLE);
+        }
+        "Log.entryAdded" => {
+            let e = &params["entry"];
+            let level = if e["level"] == "warning" { "warn".to_string() } else { e["level"].as_str().unwrap_or("log").to_string() };
+            push_limited(&mut tab.console, ConsoleEntry { level, text: e["text"].as_str().unwrap_or("").to_string(), source: e["url"].as_str().map(str::to_string) }, MAX_CONSOLE);
+        }
+        "Network.requestWillBeSent" => {
+            let entry = NetworkEntry { id: params["requestId"].as_str().unwrap_or("").into(), method: params["request"]["method"].as_str().unwrap_or("").into(), url: params["request"]["url"].as_str().unwrap_or("").into(), kind: params["type"].as_str().unwrap_or("").into(), ..Default::default() };
+            push_limited(&mut tab.network, entry, MAX_NETWORK);
+        }
+        "Network.responseReceived" => {
+            if let Some(entry) = tab.network.iter_mut().find(|n| Some(n.id.as_str()) == params["requestId"].as_str()) {
+                entry.status = params["response"]["status"].as_u64();
+                if let Some(kind) = params["type"].as_str() {
+                    entry.kind = kind.to_string();
+                }
+            }
+        }
+        "Network.loadingFailed" => {
+            if let Some(entry) = tab.network.iter_mut().find(|n| Some(n.id.as_str()) == params["requestId"].as_str()) {
+                entry.failed = Some(if params["canceled"] == json!(true) { "canceled".to_string() } else if let Some(r) = params["blockedReason"].as_str() { format!("blocked ({r})") } else { params["errorText"].as_str().unwrap_or("failed").to_string() });
+            }
+        }
+        "Page.javascriptDialogOpening" => {
+            // An alert/confirm/prompt would freeze the page (and every following action): accept it and record it.
+            push_limited(&mut tab.console, ConsoleEntry { level: "dialog".into(), text: format!("{}: {}", params["type"].as_str().unwrap_or(""), params["message"].as_str().unwrap_or("")), source: params["url"].as_str().map(str::to_string) }, MAX_CONSOLE);
+            return Some(("Page.handleJavaScriptDialog".into(), json!({ "accept": true, "promptText": params["defaultPrompt"].as_str().unwrap_or("") }), Some(session.to_string())));
+        }
+        "Page.frameStartedLoading" => tab.loading = true,
+        "Page.loadEventFired" => tab.loading = false,
+        _ => {}
+    }
+    None
+}
+
+/// Width and height of a JPEG, from its start-of-frame segment.
+pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    let mut offset = 2;
+    while offset + 9 < data.len() {
+        if data[offset] != 0xff {
+            return None;
+        }
+        let marker = data[offset + 1];
+        let length = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+            return Some((u16::from_be_bytes([data[offset + 7], data[offset + 8]]) as u32, u16::from_be_bytes([data[offset + 5], data[offset + 6]]) as u32));
+        }
+        offset += 2 + length;
+    }
+    None
+}
 
 impl BrowserSession {
     pub fn new(options: BrowserOptions) -> Arc<Self> {
@@ -1140,7 +1117,7 @@ impl BrowserSession {
         if let Some(mut child) = self.child.lock().await.take() {
             if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
                 if let Some(pid) = child.id() {
-                    super::shell::kill_tree(pid);
+                    crate::agent::shell::kill_tree(pid);
                 }
                 let _ = child.kill().await;
             }
@@ -1148,624 +1125,5 @@ impl BrowserSession {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.tabs.clear();
         state.active = None;
-    }
-}
-
-fn push_limited<T>(list: &mut Vec<T>, item: T, max: usize) {
-    list.push(item);
-    if list.len() > max {
-        list.remove(0);
-    }
-}
-
-/// What the browser reports: tabs coming and going, and each tab's console, network and dialogs.
-fn on_event(state: &Mutex<State>, method: &str, params: &Value, session: Option<&str>) -> FollowUp {
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    match method {
-        "Target.targetCreated" | "Target.targetInfoChanged" => {
-            let info = &params["targetInfo"];
-            if info["type"] != "page" {
-                return None;
-            }
-            let id = info["targetId"].as_str().unwrap_or("").to_string();
-            let (url, title) = (info["url"].as_str().unwrap_or("").to_string(), info["title"].as_str().unwrap_or("").to_string());
-            match state.tabs.iter_mut().find(|t| t.target_id == id) {
-                Some(tab) => {
-                    tab.url = url;
-                    tab.title = title;
-                }
-                None => state.tabs.push(Tab { target_id: id, url, title, ..Default::default() }),
-            }
-            return None;
-        }
-        "Target.targetDestroyed" => {
-            let id = params["targetId"].as_str().unwrap_or("");
-            state.tabs.retain(|t| t.target_id != id);
-            if state.active.as_deref() == Some(id) {
-                state.active = state.tabs.last().map(|t| t.target_id.clone());
-            }
-            return None;
-        }
-        _ => {}
-    }
-    let Some(session) = session else { return None };
-    let Some(tab) = state.tabs.iter_mut().find(|t| t.session_id.as_deref() == Some(session)) else { return None };
-    let arg_text = |a: &Value| match &a["value"] {
-        Value::Null => a["description"].as_str().or_else(|| a["type"].as_str()).unwrap_or("").to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    match method {
-        "Runtime.consoleAPICalled" => {
-            let text = params["args"].as_array().into_iter().flatten().map(arg_text).collect::<Vec<_>>().join(" ");
-            let frame = &params["stackTrace"]["callFrames"][0];
-            let source = frame["url"].as_str().map(|u| format!("{u}:{}", frame["lineNumber"].as_i64().unwrap_or(0) + 1));
-            let level = if params["type"] == "warning" { "warn".to_string() } else { params["type"].as_str().unwrap_or("log").to_string() };
-            push_limited(&mut tab.console, ConsoleEntry { level, text, source }, MAX_CONSOLE);
-        }
-        "Runtime.exceptionThrown" => {
-            let d = &params["exceptionDetails"];
-            let text = d["exception"]["description"].as_str().or_else(|| d["text"].as_str()).unwrap_or("Uncaught exception").to_string();
-            let source = d["url"].as_str().map(|u| format!("{u}:{}", d["lineNumber"].as_i64().unwrap_or(0) + 1));
-            push_limited(&mut tab.console, ConsoleEntry { level: "exception".into(), text, source }, MAX_CONSOLE);
-        }
-        "Log.entryAdded" => {
-            let e = &params["entry"];
-            let level = if e["level"] == "warning" { "warn".to_string() } else { e["level"].as_str().unwrap_or("log").to_string() };
-            push_limited(&mut tab.console, ConsoleEntry { level, text: e["text"].as_str().unwrap_or("").to_string(), source: e["url"].as_str().map(str::to_string) }, MAX_CONSOLE);
-        }
-        "Network.requestWillBeSent" => {
-            let entry = NetworkEntry { id: params["requestId"].as_str().unwrap_or("").into(), method: params["request"]["method"].as_str().unwrap_or("").into(), url: params["request"]["url"].as_str().unwrap_or("").into(), kind: params["type"].as_str().unwrap_or("").into(), ..Default::default() };
-            push_limited(&mut tab.network, entry, MAX_NETWORK);
-        }
-        "Network.responseReceived" => {
-            if let Some(entry) = tab.network.iter_mut().find(|n| Some(n.id.as_str()) == params["requestId"].as_str()) {
-                entry.status = params["response"]["status"].as_u64();
-                if let Some(kind) = params["type"].as_str() {
-                    entry.kind = kind.to_string();
-                }
-            }
-        }
-        "Network.loadingFailed" => {
-            if let Some(entry) = tab.network.iter_mut().find(|n| Some(n.id.as_str()) == params["requestId"].as_str()) {
-                entry.failed = Some(if params["canceled"] == json!(true) { "canceled".to_string() } else if let Some(r) = params["blockedReason"].as_str() { format!("blocked ({r})") } else { params["errorText"].as_str().unwrap_or("failed").to_string() });
-            }
-        }
-        "Page.javascriptDialogOpening" => {
-            // An alert/confirm/prompt would freeze the page (and every following action): accept it and record it.
-            push_limited(&mut tab.console, ConsoleEntry { level: "dialog".into(), text: format!("{}: {}", params["type"].as_str().unwrap_or(""), params["message"].as_str().unwrap_or("")), source: params["url"].as_str().map(str::to_string) }, MAX_CONSOLE);
-            return Some(("Page.handleJavaScriptDialog".into(), json!({ "accept": true, "promptText": params["defaultPrompt"].as_str().unwrap_or("") }), Some(session.to_string())));
-        }
-        "Page.frameStartedLoading" => tab.loading = true,
-        "Page.loadEventFired" => tab.loading = false,
-        _ => {}
-    }
-    None
-}
-
-/// Width and height of a JPEG, from its start-of-frame segment.
-pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
-    let mut offset = 2;
-    while offset + 9 < data.len() {
-        if data[offset] != 0xff {
-            return None;
-        }
-        let marker = data[offset + 1];
-        let length = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
-        if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
-            return Some((u16::from_be_bytes([data[offset + 7], data[offset + 8]]) as u32, u16::from_be_bytes([data[offset + 5], data[offset + 6]]) as u32));
-        }
-        offset += 2 + length;
-    }
-    None
-}
-
-// ===== The browser tool =====
-
-pub const READ_ACTIONS: &[&str] = &["tabs", "snapshot", "text", "find", "screenshot", "zoom", "console", "network", "response_body", "wait", "scroll", "scroll_at", "hover"];
-pub const NAVIGATION_ACTIONS: &[&str] = &["open", "switch_tab", "close_tab", "back", "forward", "reload", "viewport"];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Kind {
-    Read,
-    Navigate,
-    Interact,
-}
-
-/// What a browser call may do: a batch needs the approval of its strongest step.
-pub fn action_kind(parameters: &Value) -> Kind {
-    let action = parameters["action"].as_str().unwrap_or("");
-    if action == "batch" {
-        return parameters["steps"].as_array().into_iter().flatten().map(action_kind).max().unwrap_or(Kind::Read);
-    }
-    if READ_ACTIONS.contains(&action) {
-        Kind::Read
-    } else if NAVIGATION_ACTIONS.contains(&action) {
-        Kind::Navigate
-    } else {
-        Kind::Interact
-    }
-}
-
-/// The site a call is about, for approval scopes: the URL being opened, else the active tab.
-pub fn action_host(parameters: &Value, active_host: &str) -> String {
-    let open = if parameters["action"] == "batch" { parameters["steps"].as_array().into_iter().flatten().find(|s| s["action"] == "open" && s["url"].is_string()) } else if parameters["action"] == "open" { Some(parameters) } else { None };
-    match open.and_then(|o| o["url"].as_str()) {
-        Some(url) => reqwest::Url::parse(&normalize_url(url)).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
-        None => active_host.to_string(),
-    }
-}
-
-pub fn describe_call(parameters: &Value, active_host: &str) -> String {
-    if parameters["action"] == "batch" {
-        let steps = parameters["steps"].as_array().cloned().unwrap_or_default();
-        let lines: Vec<String> = steps.iter().enumerate().map(|(i, s)| format!("{}. {}", i + 1, describe_call(s, active_host).trim_start_matches("Browser: "))).collect();
-        return format!("Browser: {} steps\n{}", steps.len(), lines.join("\n"));
-    }
-    let text = |k: &str| parameters[k].as_str().unwrap_or("").to_string();
-    let target = if parameters["ref"].is_number() { format!(" [{}]", parameters["ref"]) } else if !text("selector").is_empty() { format!(" {}", text("selector")) } else if !text("text").is_empty() && text("action") == "click" { format!(" \"{}\"", text("text")) } else { String::new() };
-    let host = if active_host.is_empty() { "the page".to_string() } else { active_host.to_string() };
-    match text("action").as_str() {
-        "open" => format!("Browser: open {}{}", text("url"), if parameters["new_tab"] == json!(true) { " in a new tab" } else { "" }),
-        "click" => format!("Browser: click{target} on {host}"),
-        "click_at" => format!("Browser: click at ({}, {}) on {host}", parameters["x"], parameters["y"]),
-        "drag" => format!("Browser: drag ({}, {}) → ({}, {}) on {host}", parameters["x"], parameters["y"], parameters["to_x"], parameters["to_y"]),
-        "type" => format!("Browser: type \"{}\"{target}{} on {host}", text("text").chars().take(120).collect::<String>(), if parameters["submit"] == json!(true) { " and press Enter" } else { "" }),
-        "press" => format!("Browser: press {}", text("key")),
-        "select" => format!("Browser: select \"{}\"{target}", text("option")),
-        "viewport" => format!("Browser: viewport {}", if text("preset").is_empty() { format!("{}×{}", parameters["width"], parameters["height"]) } else { text("preset") }),
-        "evaluate" => format!("Browser: run JavaScript on {host}\n{}", text("script").chars().take(600).collect::<String>()),
-        other => format!("Browser: {other}{target}"),
-    }
-}
-
-/// The reserved port a URL points at on this machine, if any: the app's own server, which a model sometimes opens by mistake.
-pub fn reserved_port_of(url: &str, reserved: &[u16]) -> Option<u16> {
-    if reserved.is_empty() {
-        return None;
-    }
-    let lower = url.trim().to_lowercase();
-    let full = if lower.contains("://") { url.trim().to_string() } else { format!("http://{}", url.trim()) };
-    let parsed = reqwest::Url::parse(&full).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") || !matches!(parsed.host_str()?.to_lowercase().as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]" | "::1") {
-        return None;
-    }
-    let port = parsed.port_or_known_default()?;
-    reserved.contains(&port).then_some(port)
-}
-
-pub struct BrowserResult {
-    pub success: bool,
-    pub output: String,
-    pub error: Option<String>,
-    /// (data URL, caption) for models that accept images.
-    pub images: Vec<(String, String)>,
-}
-
-fn ok(output: String) -> BrowserResult {
-    BrowserResult { success: true, output, error: None, images: Vec::new() }
-}
-
-fn fail(error: String) -> BrowserResult {
-    BrowserResult { success: false, output: String::new(), error: Some(error), images: Vec::new() }
-}
-
-fn element_target(p: &Value, allow_text: bool) -> Option<Target> {
-    if let Some(r) = p["ref"].as_u64().filter(|r| *r > 0) {
-        return Some(Target { reference: Some(r), ..Default::default() });
-    }
-    if let Some(s) = p["selector"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(Target { selector: Some(s.to_string()), ..Default::default() });
-    }
-    if allow_text {
-        if let Some(t) = p["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
-            return Some(Target { text: Some(t.to_string()), ..Default::default() });
-        }
-    }
-    None
-}
-
-fn number(p: &Value, key: &str) -> Option<f64> {
-    p[key].as_f64().or_else(|| p[key].as_str().and_then(|s| s.parse().ok()))
-}
-
-fn has_point(p: &Value) -> bool {
-    number(p, "x").is_some() && number(p, "y").is_some()
-}
-
-/// Runs one action (or a batch of up to 25 steps, stopping at the first failure).
-pub async fn run_action(session: &Arc<BrowserSession>, parameters: &Value, reserved_ports: &[u16]) -> BrowserResult {
-    if parameters["action"] == "batch" {
-        let steps = parameters["steps"].as_array().cloned().unwrap_or_default();
-        if steps.is_empty() {
-            return fail("batch needs steps: [{action, ...}, ...].".into());
-        }
-        if steps.iter().any(|s| s["action"] == "batch") {
-            return fail("A batch cannot contain another batch.".into());
-        }
-        let (mut parts, mut images) = (Vec::new(), Vec::new());
-        for (index, step) in steps.iter().take(25).enumerate() {
-            let result = Box::pin(run_action(session, step, reserved_ports)).await;
-            images.extend(result.images);
-            if !result.success {
-                parts.push(format!("{}. {}: FAILED — {}", index + 1, step["action"].as_str().unwrap_or(""), result.error.clone().unwrap_or_default()));
-                let keep = images.len().saturating_sub(2);
-                return BrowserResult { success: false, output: String::new(), error: Some(format!("Batch stopped at step {} of {}.\n\n{}", index + 1, steps.len(), parts.join("\n\n"))), images: images.split_off(keep) };
-            }
-            // Intermediate page outlines are long; keep each step short and the last one complete.
-            let text = if index == steps.len() - 1 { result.output } else { result.output.lines().take(3).collect::<Vec<_>>().join("\n") };
-            parts.push(format!("{}. {}: {text}", index + 1, step["action"].as_str().unwrap_or("")));
-        }
-        let keep = images.len().saturating_sub(2);
-        return BrowserResult { success: true, output: parts.join("\n\n"), error: None, images: images.split_off(keep) };
-    }
-    if parameters["action"] == "open" {
-        if let Some(port) = parameters["url"].as_str().and_then(|u| reserved_port_of(u, reserved_ports)) {
-            return fail(format!("Not opened: port {port} on this machine is the Arzeno server you run in, not a server you started, so it would show Arzeno's own sign-in page. Instead, serve the page on another port (for example `python -m http.server 8080` or `npx serve -l 8080`) and open that."));
-        }
-    }
-    let mut result = run_one(session, parameters).await;
-    if result.success && parameters["screenshot"] == json!(true) && !matches!(parameters["action"].as_str(), Some("screenshot" | "zoom")) {
-        if let Ok((url, description)) = session.screenshot(false, None, false, None).await {
-            result.images.push((url, format!("{description}:")));
-        }
-    }
-    result
-}
-
-async fn run_one(session: &Arc<BrowserSession>, p: &Value) -> BrowserResult {
-    let action = p["action"].as_str().unwrap_or("").to_string();
-    let reply = |result: Result<String, String>| match result {
-        Ok(text) => ok(text),
-        Err(error) => fail(format!("browser {action}: {error}")),
-    };
-    let bad = |message: &str| fail(message.to_string());
-    let direction = || p["direction"].as_str().filter(|d| ["up", "down", "left", "right"].contains(d)).unwrap_or("down").to_string();
-    let button = || if p["right"] == json!(true) { "right" } else { "left" };
-    match action.as_str() {
-        "open" => match p["url"].as_str().filter(|u| !u.is_empty()) {
-            Some(url) => reply(session.open(url, p["new_tab"] == json!(true)).await),
-            None => bad("open needs a url."),
-        },
-        "tabs" => reply(session.list_tabs().await),
-        "switch_tab" => reply(session.switch_tab(number(p, "tab").unwrap_or(0.0) as usize).await),
-        "close_tab" => reply(session.close_tab(number(p, "tab").filter(|t| *t > 0.0).map(|t| t as usize)).await),
-        "back" | "forward" | "reload" => reply(session.history(&action).await),
-        "viewport" => reply(session.set_viewport(p["preset"].as_str(), number(p, "width").map(|w| w as u32), number(p, "height").map(|h| h as u32)).await),
-        "snapshot" => reply(session.snapshot(14_000).await),
-        "text" => reply(session.page_text(20_000).await),
-        "find" => match p["query"].as_str().or_else(|| p["text"].as_str()).filter(|q| !q.is_empty()) {
-            Some(query) => reply(session.find(query).await),
-            None => bad("find needs a query."),
-        },
-        "screenshot" | "zoom" => {
-            let region = p["region"].as_array().filter(|r| r.len() == 4).map(|r| [r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0), r[2].as_f64().unwrap_or(0.0), r[3].as_f64().unwrap_or(0.0)]);
-            if action == "zoom" && region.is_none() {
-                return bad("zoom needs region: [x0, y0, x1, y1].");
-            }
-            match session.screenshot(p["full_page"] == json!(true), element_target(p, false).as_ref(), p["marks"] == json!(true), if action == "zoom" { region } else { None }).await {
-                Ok((url, description)) => BrowserResult { success: true, output: format!("{description}\nThe image is attached below when the model accepts images; otherwise use snapshot to read the page."), error: None, images: vec![(url, format!("{}:", description.lines().next().unwrap_or("")))] },
-                Err(error) => fail(format!("browser {action}: {error}")),
-            }
-        }
-        "click" => match element_target(p, true) {
-            Some(target) => reply(session.click(&target, p["double"] == json!(true), button()).await),
-            None if has_point(p) => reply(session.click_at(number(p, "x").unwrap(), number(p, "y").unwrap(), p["double"] == json!(true), button()).await),
-            None => bad("click needs ref, selector or text (or x,y with click_at)."),
-        },
-        "click_at" => match (number(p, "x"), number(p, "y")) {
-            (Some(x), Some(y)) => reply(session.click_at(x, y, p["double"] == json!(true), button()).await),
-            _ => bad("click_at needs x and y from the last screenshot."),
-        },
-        "hover" => {
-            let target = element_target(p, true);
-            if target.is_none() && !has_point(p) {
-                return bad("hover needs ref, selector, text, or x and y.");
-            }
-            reply(session.hover(target.as_ref(), number(p, "x").unwrap_or(0.0), number(p, "y").unwrap_or(0.0)).await)
-        }
-        "drag" => match (number(p, "x"), number(p, "y"), number(p, "to_x"), number(p, "to_y")) {
-            (Some(x), Some(y), Some(tx), Some(ty)) => reply(session.drag((x, y), (tx, ty)).await),
-            _ => bad("drag needs x, y, to_x and to_y from the last screenshot."),
-        },
-        "type" => match p["text"].as_str() {
-            Some(text) => reply(session.type_text(element_target(p, false).as_ref(), text, p["clear"] == json!(true), p["submit"] == json!(true)).await),
-            None => bad("type needs text."),
-        },
-        "press" => match p["key"].as_str().filter(|k| !k.is_empty()) {
-            Some(key) => reply(session.press(key).await),
-            None => bad("press needs key."),
-        },
-        "select" => match (element_target(p, false), p["option"].as_str().filter(|o| !o.is_empty())) {
-            (Some(target), Some(option)) => reply(session.select(&target, option).await),
-            _ => bad("select needs ref or selector, and option."),
-        },
-        "scroll" => reply(session.scroll(if p["direction"] == "up" { "up" } else { "down" }, number(p, "amount"), element_target(p, false).as_ref()).await),
-        "scroll_at" => match (number(p, "x"), number(p, "y")) {
-            (Some(x), Some(y)) => reply(session.scroll_at(x, y, &direction(), number(p, "amount").unwrap_or(400.0)).await),
-            _ => bad("scroll_at needs x and y."),
-        },
-        "wait" => reply(session.wait_for(p["text"].as_str(), p["selector"].as_str(), number(p, "ms").map(|m| m as u64)).await),
-        "console" => reply(session.console_log(p["level"].as_str(), p["pattern"].as_str()).await),
-        "network" => reply(session.network_log(p["failed_only"] == json!(true), p["filter"].as_str()).await),
-        "response_body" => match p["request_id"].as_str().filter(|r| !r.is_empty()) {
-            Some(id) => reply(session.response_body(id).await),
-            None => bad("response_body needs request_id from the network action."),
-        },
-        "evaluate" => match p["script"].as_str().filter(|s| !s.is_empty()) {
-            Some(script) => reply(session.run_script(script).await),
-            None => bad("evaluate needs script."),
-        },
-        other => fail(format!("Unknown browser action \"{other}\".")),
-    }
-}
-
-static SESSION: OnceLock<Arc<BrowserSession>> = OnceLock::new();
-
-/// The browser of this process: one window for every conversation, started on first use.
-pub fn shared(env: Vec<(String, String)>) -> Arc<BrowserSession> {
-    SESSION.get_or_init(|| BrowserSession::new(BrowserOptions::from_environment(env))).clone()
-}
-
-/// The host of the active tab when the browser has been started (nothing is started to find out).
-pub fn active_host_now() -> String {
-    SESSION.get().map(|s| s.active_host()).unwrap_or_default()
-}
-
-#[allow(dead_code)]
-fn unused(_: &str) -> String {
-    shorten("", 1)
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    #[test]
-    fn addresses_are_completed_like_a_user_would_type_them() {
-        assert_eq!(normalize_url("example.com/a"), "https://example.com/a");
-        assert_eq!(normalize_url("localhost:3000"), "http://localhost:3000");
-        assert_eq!(normalize_url("127.0.0.1/x"), "http://127.0.0.1/x");
-        assert_eq!(normalize_url("[::1]:80"), "http://[::1]:80");
-        assert_eq!(normalize_url("localhost.evil.com"), "https://localhost.evil.com", "only the host itself counts as local");
-        for kept in ["http://a", "HTTPS://a", "file:///x", "about:blank", "data:text/html,hi", "chrome://version"] {
-            assert_eq!(normalize_url(kept), kept);
-        }
-    }
-
-    #[test]
-    fn a_call_needs_the_approval_of_its_strongest_step() {
-        let kind = |v: Value| action_kind(&v);
-        assert_eq!(kind(json!({ "action": "snapshot" })), Kind::Read);
-        assert_eq!(kind(json!({ "action": "open", "url": "x" })), Kind::Navigate);
-        assert_eq!(kind(json!({ "action": "click", "ref": 1 })), Kind::Interact);
-        assert_eq!(kind(json!({ "action": "evaluate", "script": "1" })), Kind::Interact);
-        assert_eq!(kind(json!({ "action": "batch", "steps": [{ "action": "snapshot" }, { "action": "open" }] })), Kind::Navigate);
-        assert_eq!(kind(json!({ "action": "batch", "steps": [{ "action": "open" }, { "action": "type", "text": "a" }, { "action": "tabs" }] })), Kind::Interact);
-        assert_eq!(kind(json!({ "action": "batch", "steps": [] })), Kind::Read);
-        assert_eq!(action_host(&json!({ "action": "open", "url": "docs.rs/axum" }), "other"), "docs.rs");
-        assert_eq!(action_host(&json!({ "action": "batch", "steps": [{ "action": "click" }, { "action": "open", "url": "localhost:3000" }] }), "other"), "localhost");
-        assert_eq!(action_host(&json!({ "action": "click" }), "shop.test"), "shop.test");
-        assert_eq!(describe_call(&json!({ "action": "click", "ref": 7 }), "shop.test"), "Browser: click [7] on shop.test");
-        assert_eq!(describe_call(&json!({ "action": "batch", "steps": [{ "action": "open", "url": "a.test" }, { "action": "type", "text": "hi", "ref": 2, "submit": true }] }), "a.test"), "Browser: 2 steps\n1. open a.test\n2. type \"hi\" [2] and press Enter on a.test");
-        assert_eq!(describe_call(&json!({ "action": "snapshot" }), ""), "Browser: snapshot");
-    }
-
-    #[test]
-    fn the_apps_own_port_is_not_a_page_to_open() {
-        let ports = [8765u16];
-        for own in ["http://localhost:8765/", "127.0.0.1:8765", "http://0.0.0.0:8765/x", "http://[::1]:8765"] {
-            assert_eq!(reserved_port_of(own, &ports), Some(8765), "{own}");
-        }
-        for other in ["http://localhost:3000", "https://example.com:8765", "http://localhost", "file:///x", "not a url at all"] {
-            assert_eq!(reserved_port_of(other, &ports), None, "{other}");
-        }
-        assert_eq!(reserved_port_of("http://localhost:8765", &[]), None);
-    }
-
-    #[test]
-    fn the_page_scripts_get_their_target_and_values() {
-        let located = script("locate", Some(&Target { reference: Some(5), ..Default::default() }), &[]);
-        assert!(located.contains("({\"ref\":5})") && !located.contains("__TARGET__"));
-        let by_text = Target { text: Some("Sign \"in\"".into()), ..Default::default() };
-        assert!(script("focus", Some(&by_text), &[("__CLEAR__", "true".into())]).contains("{\"text\":\"Sign \\\"in\\\"\"}") && script("focus", Some(&by_text), &[("__CLEAR__", "true".into())]).contains("if (true)"));
-        assert!(script("snapshot", None, &[("__MAX__", "6000".into())]).contains("const MAX = 6000;"));
-        assert!(script("find", None, &[("\"__QUERY__\"", json!("log\"in").to_string())]).contains("\"log\\\"in\".toLowerCase()"));
-        assert_eq!(Target { reference: Some(2), ..Default::default() }.describe(), "ref 2");
-        assert_eq!(shorten("  a   b  ", 10), "a b");
-    }
-
-    #[test]
-    fn jpeg_sizes_are_read_from_the_header() {
-        let mut data = vec![0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0x01, 0x2c, 0x00, 0xc8];
-        data.extend(std::iter::repeat(0).take(20));
-        assert_eq!(jpeg_size(&data), Some((200, 300)));
-        assert_eq!(jpeg_size(&[0, 1, 2]), None);
-    }
-
-    // ----- A real browser -----
-
-    /// A page that exercises what the tool does: a form, a button, console output, a failing request and navigation.
-    pub(crate) async fn test_site() -> String {
-        use axum::{routing::get, Router};
-        let app = Router::new()
-            .route("/", get(|| async { axum::response::Html(r#"<!doctype html><html><head><title>Test shop</title></head><body>
-                <h1>Test shop</h1>
-                <label>Search <input id="q" name="q" placeholder="find a product"></label>
-                <button id="go" onclick="document.getElementById('out').textContent='searched: ' + document.getElementById('q').value; console.log('search clicked'); fetch('/missing');">Search</button>
-                <select id="size"><option value="s">Small</option><option value="l">Large</option></select>
-                <p id="out">nothing yet</p>
-                <a href="/second">Go to the second page</a>
-                <script>console.error('boot problem'); window.addEventListener('keydown', e => { if (e.key === 'F2') document.getElementById('out').textContent = 'F2 pressed'; });</script>
-                </body></html>"#) }))
-            .route("/second", get(|| async { axum::response::Html("<!doctype html><title>Second</title><h2>Second page</h2><p>Hello from the second page.</p>") }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{address}")
-    }
-
-    pub(crate) fn headless_session(name: &str) -> Option<Arc<BrowserSession>> {
-        find_browser()?;
-        let profile = std::env::temp_dir().join(format!("arzeno-browser-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&profile);
-        let mut env: Vec<(String, String)> = std::env::vars().collect();
-        env.push(("ARZENO_TEST".into(), "1".into()));
-        Some(BrowserSession::new(BrowserOptions { profile_dir: profile, headless: true, env, extra_args: vec!["--disable-gpu".into(), "--no-sandbox".into()] }))
-    }
-
-    #[tokio::test]
-    async fn a_real_browser_opens_reads_clicks_types_and_reports_what_went_wrong() {
-        let Some(browser) = headless_session("real") else { return };
-        let site = test_site().await;
-        let run = |p: Value| {
-            let browser = browser.clone();
-            async move { run_action(&browser, &p, &[]).await }
-        };
-        let opened = run(json!({ "action": "open", "url": &site })).await;
-        assert!(opened.success, "{:?}", opened.error);
-        assert!(opened.output.contains("Page: Test shop") && opened.output.contains("# Test shop") && opened.output.contains("input \"find a product\"") && opened.output.contains("button \"Search\"") && opened.output.contains("link \"Go to the second page\""), "{}", opened.output);
-        assert!(opened.output.contains("Note: ") && opened.output.contains("console error(s)"), "the boot error is noticed: {}", opened.output);
-        let refs: Vec<(String, String)> = opened.output.lines().filter_map(|l| l.strip_prefix('[')).filter_map(|l| l.split_once("] ")).map(|(n, rest)| (n.to_string(), rest.to_string())).collect();
-        let ref_of = |needle: &str| refs.iter().find(|(_, r)| r.contains(needle)).map(|(n, _)| n.parse::<u64>().unwrap()).unwrap_or_else(|| panic!("no ref for {needle} in {refs:?}"));
-
-        // Type into the field by ref, choose an option, click the button.
-        let typed = run(json!({ "action": "type", "ref": ref_of("input"), "text": "red shoes" })).await;
-        assert!(typed.success, "{:?}", typed.error);
-        let chosen = run(json!({ "action": "select", "selector": "#size", "option": "Large" })).await;
-        assert_eq!(chosen.output, "Selected \"Large\".");
-        let clicked = run(json!({ "action": "click", "ref": ref_of("button \"Search\"") })).await;
-        assert!(clicked.success && clicked.output.contains("searched: red shoes"), "{:?} {}", clicked.error, clicked.output);
-        // What happened in the page.
-        let console = run(json!({ "action": "console" })).await;
-        assert!(console.output.contains("[error] boot problem") && console.output.contains("[log] search clicked"), "{}", console.output);
-        let errors = run(json!({ "action": "console", "level": "error" })).await;
-        assert!(errors.output.contains("boot problem") && !errors.output.contains("search clicked"));
-        let failed = run(json!({ "action": "network", "failed_only": true })).await;
-        assert!(failed.output.contains("GET 404") && failed.output.contains("/missing"), "{}", failed.output);
-        let value = run(json!({ "action": "evaluate", "script": "({ answer: 6 * 7, title: document.title, typed: document.getElementById('q').value, size: document.getElementById('size').value })" })).await;
-        assert_eq!(serde_json::from_str::<Value>(&value.output).unwrap(), json!({ "answer": 42, "title": "Test shop", "typed": "red shoes", "size": "l" }));
-        assert_eq!(run(json!({ "action": "evaluate", "script": "const once = 1; once" })).await.output, "1");
-        assert_eq!(run(json!({ "action": "evaluate", "script": "const once = 2; once" })).await.output, "2", "a const can be declared again, as in the DevTools console");
-        let thrown = run(json!({ "action": "evaluate", "script": "nope.nothing" })).await;
-        assert!(!thrown.success && thrown.error.unwrap().contains("nope is not defined"));
-        // Keys, text search, finding elements.
-        assert!(run(json!({ "action": "press", "key": "F2" })).await.success);
-        assert_eq!(run(json!({ "action": "evaluate", "script": "document.getElementById('out').textContent" })).await.output, "F2 pressed");
-        assert!(run(json!({ "action": "wait", "text": "f2 pressed", "ms": 2000 })).await.output.starts_with("Found text"));
-        assert!(!run(json!({ "action": "wait", "selector": "#never", "ms": 400 })).await.success);
-        let found = run(json!({ "action": "find", "query": "find product" })).await;
-        assert!(found.output.starts_with("Elements matching \"find product\":") && found.output.contains("\"find a product\""), "{}", found.output);
-        // Navigation: a link, tabs, back.
-        let link = run(json!({ "action": "click", "text": "Go to the second page" })).await;
-        assert!(link.success && link.output.contains("Page: Second"), "{:?} {}", link.error, link.output);
-        assert!(run(json!({ "action": "text" })).await.output.contains("Hello from the second page."));
-        let back = run(json!({ "action": "back" })).await;
-        assert!(back.output.contains("Page: Test shop"), "{}", back.output);
-        assert!(run(json!({ "action": "forward" })).await.output.contains("Page: Second"), "forward returns to the page we left");
-        assert_eq!(run(json!({ "action": "forward" })).await.output, "There is no page to go forward to.");
-        assert!(run(json!({ "action": "back" })).await.output.contains("Page: Test shop"));
-        let second_tab = run(json!({ "action": "open", "url": format!("{site}/second"), "new_tab": true })).await;
-        assert!(second_tab.output.contains("Page: Second"));
-        let tabs = run(json!({ "action": "tabs" })).await;
-        assert!(tabs.output.contains("[1] Test shop") && tabs.output.contains("*") && tabs.output.contains("/second"), "{}", tabs.output);
-        assert!(run(json!({ "action": "switch_tab", "tab": 1 })).await.output.contains("Page: Test shop"));
-        assert!(run(json!({ "action": "switch_tab", "tab": 9 })).await.error.unwrap().contains("There is no tab 9"));
-        assert!(run(json!({ "action": "close_tab", "tab": 2 })).await.output.starts_with("Closed the tab."));
-        // Pictures and coordinates.
-        let shot = run(json!({ "action": "screenshot", "marks": true })).await;
-        assert!(shot.success && shot.images.len() == 1 && shot.images[0].0.starts_with("data:image/jpeg;base64,"), "{:?}", shot.error);
-        assert!(shot.output.contains("Marked elements (use ref=N):") && shot.output.contains("click_at/hover/drag/scroll coordinates"), "{}", shot.output);
-        let image = base64::engine::general_purpose::STANDARD.decode(shot.images[0].0.trim_start_matches("data:image/jpeg;base64,")).unwrap();
-        assert!(jpeg_size(&image).map(|(w, h)| w > 100 && h > 100).unwrap_or(false));
-        let page = run(json!({ "action": "screenshot", "full_page": true })).await;
-        assert!(page.output.starts_with("Screenshot of the whole page"));
-        let zoom = run(json!({ "action": "zoom", "region": [0, 0, 200, 100] })).await;
-        assert!(zoom.success && zoom.output.starts_with("Zoomed screenshot"), "{:?}", zoom.error);
-        let at = run(json!({ "action": "click_at", "x": 20, "y": 20 })).await;
-        assert!(at.success, "{:?}", at.error);
-        // Responsive testing.
-        let mobile = run(json!({ "action": "viewport", "preset": "mobile" })).await;
-        assert!(mobile.success && mobile.output.starts_with("Viewport set to 390×844"), "{:?}", mobile.error);
-        assert_eq!(run(json!({ "action": "evaluate", "script": "screen.width" })).await.output, "390");
-        assert!(run(json!({ "action": "viewport", "preset": "desktop" })).await.output.contains("desktop"));
-        // A batch runs in order and stops at the first failure.
-        let batch = run(json!({ "action": "batch", "steps": [{ "action": "open", "url": &site }, { "action": "type", "selector": "#q", "text": "batch" }, { "action": "click", "selector": "#go" }] })).await;
-        assert!(batch.success && batch.output.contains("1. open:") && batch.output.contains("3. click:") && batch.output.contains("searched: batch"), "{:?} {}", batch.error, batch.output);
-        let stopped = run(json!({ "action": "batch", "steps": [{ "action": "click", "selector": "#nope" }, { "action": "tabs" }] })).await;
-        assert!(!stopped.success && stopped.error.as_ref().unwrap().starts_with("Batch stopped at step 1 of 2.") && !stopped.error.as_ref().unwrap().contains("2. tabs"), "{:?}", stopped.error);
-        // Mistakes are explained.
-        assert!(run(json!({ "action": "click", "selector": "#nope" })).await.error.unwrap().contains("No element matches selector #nope"));
-        assert!(run(json!({ "action": "click" })).await.error.unwrap().contains("click needs ref, selector or text"));
-        assert!(run(json!({ "action": "type", "ref": 1 })).await.error.unwrap().contains("type needs text"));
-        assert!(run(json!({ "action": "dance" })).await.error.unwrap().contains("Unknown browser action"));
-        // A port nothing listens on (picked, not assumed: a developer machine may well run something on 8765).
-        let free = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
-        let url = format!("http://localhost:{free}/");
-        let unreachable = run(json!({ "action": "open", "url": url })).await;
-        assert!(unreachable.error.unwrap().contains(&format!("Could not open {url}")), "without a reserved port it is just a page that fails to load");
-        let reserved = run_action(&browser, &json!({ "action": "open", "url": url }), &[free]).await;
-        assert!(reserved.error.unwrap().starts_with(&format!("Not opened: port {free} on this machine is the Arzeno server")));
-        browser.close().await;
-    }
-
-    #[tokio::test]
-    async fn dialogs_do_not_freeze_the_page() {
-        let Some(browser) = headless_session("dialog") else { return };
-        let page = "data:text/html,<button id=b onclick=\"alert('careful'); document.title = 'after alert'\">go</button>";
-        assert!(run_action(&browser, &json!({ "action": "open", "url": page }), &[]).await.success);
-        let click = run_action(&browser, &json!({ "action": "click", "selector": "#b" }), &[]).await;
-        assert!(click.success, "{:?}", click.error);
-        assert_eq!(run_action(&browser, &json!({ "action": "evaluate", "script": "document.title" }), &[]).await.output, "after alert", "the alert was accepted and the script went on");
-        assert!(run_action(&browser, &json!({ "action": "console" }), &[]).await.output.contains("[dialog] alert: careful"));
-        browser.close().await;
-    }
-
-    #[tokio::test]
-    async fn the_page_shows_that_the_agent_controls_it_and_what_it_does() {
-        let Some(browser) = headless_session("fx") else { return };
-        let page = "data:text/html,<input id=i><button id=b>go</button>";
-        assert!(run_action(&browser, &json!({ "action": "open", "url": page }), &[]).await.success);
-        let probe = |expression: &'static str| {
-            let browser = browser.clone();
-            async move { run_action(&browser, &json!({ "action": "evaluate", "script": expression }), &[]).await.output }
-        };
-        // The frame and its badge are on the page the agent opened.
-        assert_eq!(probe("document.getElementById('__arzeno_frame') ? document.getElementById('__arzeno_frame').innerText : 'none'").await, "Arzeno controls this tab");
-        // A click moves the Arzeno cursor there and captions the action.
-        assert!(run_action(&browser, &json!({ "action": "click", "selector": "#b" }), &[]).await.success);
-        assert_eq!(probe("document.getElementById('__arzeno_cursor') ? 'cursor' : 'none'").await, "cursor");
-        assert!(probe("document.getElementById('__arzeno_fx').innerText").await.contains("Click button \"go\""));
-        assert!(run_action(&browser, &json!({ "action": "type", "selector": "#i", "text": "hola" }), &[]).await.success);
-        assert!(probe("document.getElementById('__arzeno_fx').innerText").await.contains("Type \"hola\""));
-        // A screenshot is taken without them (the model sees the page as it is) and they are back right after.
-        let shot = run_action(&browser, &json!({ "action": "screenshot" }), &[]).await;
-        assert!(shot.success, "{:?}", shot.error);
-        assert_eq!(probe("document.getElementById('__arzeno_frame').style.visibility").await, "visible");
-        browser.close().await;
-    }
-
-    #[tokio::test]
-    async fn the_user_can_point_at_an_element_and_it_is_described_with_a_screenshot() {
-        let Some(browser) = headless_session("pick") else { return };
-        let page = "data:text/html,<h1>Titlu</h1><button id=buy class=primary data-x=1>Cumpara acum</button>";
-        assert!(run_action(&browser, &json!({ "action": "open", "url": page }), &[]).await.success);
-        let waiting = { let b = browser.clone(); tokio::spawn(async move { b.pick_element(&tokio_util::sync::CancellationToken::new(), Duration::from_secs(30)).await }) };
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        // The user clicks on the button in the live view: the click reaches the page's picker.
-        let click = run_action(&browser, &json!({ "action": "click", "selector": "#buy" }), &[]).await;
-        assert!(click.success, "{:?}", click.error);
-        let picked = waiting.await.unwrap().unwrap().expect("an element was picked");
-        assert_eq!((picked["tag"].as_str(), picked["selector"].as_str(), picked["text"].as_str()), (Some("button"), Some("#buy"), Some("Cumpara acum")), "{picked}");
-        assert_eq!(picked["attributes"]["data-x"], "1");
-        assert!(picked["screenshot"].as_str().unwrap_or("").starts_with("data:image/"), "an image of the element");
-        // Cancel: nothing is picked and the picker is gone.
-        let token = tokio_util::sync::CancellationToken::new();
-        let cancelled = { let (b, t) = (browser.clone(), token.clone()); tokio::spawn(async move { b.pick_element(&t, Duration::from_secs(30)).await }) };
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        token.cancel();
-        assert!(cancelled.await.unwrap().unwrap().is_none());
-        assert_eq!(run_action(&browser, &json!({ "action": "evaluate", "script": "String(window.__arzenoPickerActive)" }), &[]).await.output, "false");
-        browser.close().await;
     }
 }

@@ -10,31 +10,16 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::exec::{format_todos, Executor, ToolResult};
+pub use super::context::{build_user_content, message_tokens, LiveContext};
+pub use super::exec::{format_todos, Executor, ToolResult};
+pub use super::host::{Approval, ApprovalMeta, Host};
+pub use super::output::{agent_temp_root, compact_tool_output_text, deferred_result_ids, spill_large_output};
+pub use super::overflow::context_overflow;
 use super::prompt::{build_system_prompt, PromptContext};
 use super::shell::{assess_command, cap_output, describe_shell, Decision};
 use super::{approval_scope, describe_call, is_read_only_mode, is_read_only_tool, resolve_subagent_type, subagent_label, subagent_tools, tools_for_mode, validate_tool_call, SubagentType};
 use crate::provider::{complete, estimate_tokens, ChatRequest, Completion, Delta, ProviderError, ToolCall};
-use crate::settings::{active_provider, cap_tool_round, compaction_enabled, compaction_strategy, compact_tool_output, context_window, file_part_lines, keep_recent_messages, output_token_budget, spill_threshold_chars};
-
-pub const MAX_IDENTICAL_CALLS: u32 = 10;
-pub const MAX_IDENTICAL_SHELL_CALLS: u32 = 4;
-pub const MAX_CONSECUTIVE_FAILURES: u32 = 10;
-/// How many rounds in a row where every tool call was a repeat before the agent is forced to answer.
-pub const MAX_REPEAT_STRIKES: u32 = 2;
-pub const MAX_TOOL_CALLS_PER_RESPONSE: usize = 16;
-pub const MAX_PROVIDER_RETRIES: u32 = 4;
-pub const MAX_LENGTH_RECOVERIES: u32 = 3;
-pub const MAX_EMPTY_NUDGES: u32 = 2;
-/// How many times a request the model server refused as too long is squeezed and sent again.
-pub const MAX_OVERFLOW_ROUNDS: u32 = 4;
-/// How many times an active goal sends the agent back to work after it gave a final answer.
-pub const MAX_GOAL_ROUNDS: u32 = 6;
-/// Sub-agents report back sooner than the parent: on a local model every step can take minutes.
-/// A fetched page longer than this is condensed when the model asked a question about it.
-pub const WEB_SUMMARY_THRESHOLD: usize = 12_000;
-pub const EXPLORE_MAX_STEPS: usize = 30;
-pub const SUBAGENT_MAX_STEPS: usize = 60;
+use crate::settings::{active_provider, cap_tool_round, compaction_enabled, compaction_strategy, compact_tool_output, context_window, explore_max_steps, file_part_lines, keep_recent_messages, max_consecutive_failures, max_empty_nudges, max_goal_rounds, max_identical_calls, max_identical_shell_calls, max_length_recoveries, max_overflow_rounds, max_provider_retries, max_repeat_strikes, max_tool_calls_per_response, output_token_budget, spill_threshold_chars, subagent_max_steps, web_summary_threshold};
 const MAX_REPEATED_RESULT_CHARS: usize = 6000;
 const TOOL_RESULT_CHAR_LIMIT: usize = 100_000;
 /// The prefix of a repeated-call result, so the loop can tell a repeat from a real failure.
@@ -44,184 +29,6 @@ const STATE_PRESERVING_TOOLS: [&str; 12] = ["read_file", "glob", "grep", "list_d
 
 /// Tools whose output is terminal text, where colour codes, progress redraws and repeated lines carry no information.
 const COMPACTED_TOOLS: [&str; 3] = ["run_terminal", "shell_output", "terminal"];
-/// Tools that page their own output (read_file) or whose output is the file itself: never spilled.
-const NEVER_SPILLED: [&str; 4] = ["read_file", "todo_write", "ask_user", "exit_plan_mode"];
-
-/// The head and tail a spilled result keeps in the conversation, and the middle it points to in its file.
-const SPILL_HEAD_CHARS: usize = 12_000;
-const SPILL_TAIL_CHARS: usize = 6_000;
-
-/// Cleans terminal output before it enters the conversation: removes ANSI colour codes, keeps only the final state of
-/// lines redrawn with a carriage return (progress bars), strips trailing spaces, collapses runs of blank lines and
-/// runs of identical lines. Nothing but noise is removed, and it runs before the result is added to the history, so
-/// messages already sent never change and a local server's prefix cache stays valid.
-pub fn compact_tool_output_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek().copied() {
-            // A CSI sequence: ends at a final byte (@-~).
-            Some('[') => {
-                chars.next();
-                while let Some(next) = chars.peek().copied() {
-                    chars.next();
-                    if ('@'..='~').contains(&next) || next == '~' {
-                        break;
-                    }
-                }
-            }
-            // An OSC sequence: ends at BEL or ST.
-            Some(']') => {
-                chars.next();
-                while let Some(next) = chars.peek().copied() {
-                    chars.next();
-                    if next == '\u{07}' || next == '\x1b' {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut lines: Vec<String> = out
-        .replace("\r\n", "\n")
-        .split('\n')
-        .map(|line| {
-            let redrawn: Vec<&str> = line.split('\r').filter(|s| !s.is_empty()).collect();
-            let last = redrawn.last().copied().unwrap_or("");
-            last.trim_end_matches([' ', '\t']).to_string()
-        })
-        .collect();
-    let mut cleaned: Vec<String> = Vec::new();
-    let mut blank = 0usize;
-    let mut i = 0usize;
-    while i < lines.len() {
-        if lines[i].is_empty() {
-            blank += 1;
-            if blank <= 1 {
-                cleaned.push(String::new());
-            }
-            i += 1;
-            continue;
-        }
-        blank = 0;
-        let mut j = i + 1;
-        while j < lines.len() && lines[j] == lines[i] {
-            j += 1;
-        }
-        let count = j - i;
-        if count >= 3 {
-            cleaned.push(lines[i].clone());
-            cleaned.push(format!("[previous line repeated {} more times]", count - 1));
-        } else {
-            for k in i..j {
-                cleaned.push(lines[k].clone());
-            }
-        }
-        i = j;
-    }
-    cleaned.join("\n")
-}
-
-/// A tool result longer than the threshold is saved in full under the agent's temp folder, and the model gets its
-/// start and end plus the file's path: it can read exactly the part it needs with read_file (offset/limit) or grep
-/// instead of losing the middle, and the conversation does not carry tens of thousands of characters it may never need.
-pub fn spill_large_output(tool: &str, text: &str, threshold: i64, temp_root: Option<&std::path::Path>) -> (String, Option<String>) {
-    let chars = text.chars().count();
-    if threshold <= 0 || chars as i64 <= threshold || NEVER_SPILLED.contains(&tool) {
-        return (text.to_string(), None);
-    }
-    let safe_tool = tool.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-', "_").chars().take(40).collect::<String>();
-    let safe_tool = if safe_tool.is_empty() { "tool".to_string() } else { safe_tool };
-    let file = temp_root.map(|root| root.join("spill").join(format!("{}-{safe_tool}-{}.txt", crate::server::auth::now_ms(), crate::server::auth::random_token(3))));
-    let saved = match &file {
-        Some(path) => std::fs::create_dir_all(path.parent().unwrap_or(&std::env::temp_dir())).and_then(|_| std::fs::write(path, text)).is_ok(),
-        None => false,
-    };
-    if !saved {
-        // No place to save it: fall back to cutting the middle, as before.
-        let all = text.chars().collect::<Vec<_>>();
-        let head: String = all.iter().take(SPILL_HEAD_CHARS).collect();
-        let tail: String = all[all.len().saturating_sub(SPILL_TAIL_CHARS)..].iter().collect();
-        return (format!("{head}\n\n... [{} characters cut] ...\n\n{tail}", chars.saturating_sub(SPILL_HEAD_CHARS + SPILL_TAIL_CHARS)), None);
-    }
-    let path = file.unwrap();
-    let lines = text.lines().count();
-    let head: String = text.chars().take(SPILL_HEAD_CHARS).collect();
-    let tail: String = text.chars().collect::<Vec<_>>()[chars.saturating_sub(SPILL_TAIL_CHARS)..].iter().collect();
-    (format!(
-        "{head}\n\n... [{} characters in the middle not shown] ...\n\n{tail}\n\n[Output too long: {chars} characters, {lines} lines. The full output is saved in {}. Read the part you need with read_file (file_path, offset, limit) or search it with grep; do not run the command again just to see more.]",
-        chars.saturating_sub(SPILL_HEAD_CHARS + SPILL_TAIL_CHARS),
-        path.display()
-    ), Some(path.to_string_lossy().into_owned()))
-}
-
-/// Which results of this round do not fit what is left of the context window. Ten parallel file reads would
-/// otherwise add more than the window holds, forcing a compaction, after which the same files are read again.
-/// Results are never cut: the first ones are kept whole, and the rest are deferred (the model asks again).
-pub fn deferred_result_ids(contents: &[(String, String)], read_only: &HashSet<String>, round_cap_tokens: Option<u64>) -> HashSet<String> {
-    let mut deferred = HashSet::new();
-    let Some(round_cap_tokens) = round_cap_tokens else { return deferred };
-    let mut remaining = round_cap_tokens * 4;
-    let mut kept = 0usize;
-    for (id, text) in contents {
-        if kept > 0 && text.chars().count() as u64 > remaining && read_only.contains(id) {
-            deferred.insert(id.clone());
-            continue;
-        }
-        remaining -= text.chars().count() as u64;
-        kept += 1;
-    }
-    deferred
-}
-
-/// The temp folder the agent's processes write in (its scratchpad): TMPDIR when set, else the system temp.
-fn agent_temp_root() -> Option<std::path::PathBuf> {
-    std::env::var_os("TMPDIR").map(std::path::PathBuf::from).or_else(|| std::env::temp_dir().into())
-}
-
-/// What the approval card shows and what "allow for this session" covers.
-#[derive(Debug, Clone, Default)]
-pub struct ApprovalMeta {
-    pub read_only: bool,
-    pub description: String,
-    pub preview: Option<Value>,
-    pub scope: Option<(String, String)>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Approval {
-    pub approved: bool,
-    /// Instructions the user gave when refusing.
-    pub feedback: Option<String>,
-}
-
-/// How the agent talks to whoever runs it (the chat controller) while it works.
-#[async_trait]
-pub trait Host: Send + Sync {
-    fn agent_message(&self, content: &str, streaming: bool, metrics: Option<&Value>);
-    fn thinking(&self, content: &str, streaming: bool);
-    fn tool_progress(&self, progress: Option<Value>);
-    fn tool_log(&self, tool: &str, content: &str, file_path: Option<&str>);
-    fn file_change(&self, change: &Value);
-    fn status(&self, status: &str);
-    fn error(&self, message: &str);
-    fn metrics(&self, metrics: &Value);
-    fn mode_changed(&self, mode: &str);
-    /// The conversation changed (a message was added, the context was compacted): whoever shows it must refresh its token counts.
-    fn context_dirty(&self) {}
-    /// The active goal (marathon mode or the goal tool), or none once it ends or is complete.
-    fn goal(&self, _goal: Option<&str>) {}
-    /// The context (what the model receives) changed: the context circle can be refreshed.
-    fn context(&self) {}
-    async fn approve(&self, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval;
-    async fn ask_user(&self, question: &str, options: &[Value], multi_select: bool) -> Option<String>;
-    async fn plan_approval(&self, plan: &str) -> (bool, Option<String>);
-}
 
 #[derive(Clone)]
 pub struct AgentOptions {
@@ -264,62 +71,6 @@ pub struct Agent {
     pub live: Arc<Mutex<LiveContext>>,
 }
 
-/// What the model receives, kept where the controller can read it while a run holds the agent: the context circle and
-/// the context viewer (as `getContextStats` and `getContextSnapshot` of the TypeScript agent).
-#[derive(Default)]
-pub struct LiveContext {
-    pub system: String,
-    pub tool_names: Vec<String>,
-    pub tool_tokens: u64,
-    pub history: Vec<Value>,
-    /// The reply (and reasoning) being generated right now.
-    pub reply: String,
-    pub reasoning: String,
-    pub generating_since: Option<Instant>,
-    /// Real tokens per estimated token, measured on the last request the server reported usage for.
-    pub scale: Option<f64>,
-}
-
-impl LiveContext {
-    /// Tokens by kind: (messages, tool results, system prompt and tool definitions), in real tokens.
-    pub fn tokens(&self) -> (u64, u64, u64) {
-        let (mut messages, mut results) = (0u64, 0u64);
-        for message in &self.history {
-            if message["role"] == "tool" { results += message_tokens(message) } else { messages += message_tokens(message) }
-        }
-        messages += estimate_tokens(&self.reply) + estimate_tokens(&self.reasoning);
-        let fixed = estimate_tokens(&self.system) + self.tool_tokens;
-        let scale = self.scale.unwrap_or(1.0);
-        let scaled = |n: u64| (n as f64 * scale).round() as u64;
-        (scaled(messages), scaled(results), scaled(fixed))
-    }
-
-    /// Everything the model receives, in order, plus the reply being generated right now.
-    pub fn snapshot(&self) -> String {
-        let (_, _, fixed) = self.tokens();
-        let mut parts = vec![
-            format!("===== SYSTEM PROMPT (~{} tokens) =====\n{}", estimate_tokens(&self.system), self.system),
-            format!("===== TOOLS ({} definitions, ~{} tokens) =====\n{}", self.tool_names.len(), self.tool_tokens, self.tool_names.join(", ")),
-        ];
-        let _ = fixed;
-        for (index, message) in self.history.iter().enumerate() {
-            let content = match &message["content"] {
-                Value::String(text) => text.clone(),
-                Value::Array(items) => items.iter().map(|p| p["text"].as_str().unwrap_or("[image]").to_string()).collect::<Vec<_>>().join("\n"),
-                _ => String::new(),
-            };
-            let calls = message["tool_calls"].as_array().filter(|c| !c.is_empty()).map(|calls| format!("\nTool calls: {}", calls.iter().map(|c| format!("{} {}", c["function"]["name"].as_str().unwrap_or(""), c["function"]["arguments"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n"))).unwrap_or_default();
-            let name = message["name"].as_str().map(|n| format!(" ({n})")).unwrap_or_default();
-            parts.push(format!("===== {}. {}{name} =====\n{content}{calls}", index + 1, message["role"].as_str().unwrap_or("").to_uppercase()));
-        }
-        if let Some(since) = self.generating_since {
-            let body = [if self.reasoning.is_empty() { String::new() } else { format!("[reasoning]\n{}", self.reasoning) }, if self.reply.is_empty() && self.reasoning.is_empty() { "Waiting for the model to start answering...".to_string() } else { self.reply.clone() }].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
-            parts.push(format!("===== ASSISTANT (generating, {}s) =====\n{body}", since.elapsed().as_secs()));
-        }
-        parts.join("\n\n")
-    }
-}
-
 /// One question to the active model, answered in text (no tools): the helper calls such as "Enhance prompt".
 pub async fn ask_model(settings: &Value, system: &str, user: &str, temperature: f64) -> Result<String, String> {
     let provider = active_provider(settings).ok_or("No model is set up. Open Settings and add a provider.")?;
@@ -333,53 +84,6 @@ pub async fn ask_model(settings: &Value, system: &str, user: &str, temperature: 
     let idle = Duration::from_secs(settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
     let done = complete(&reqwest::Client::new(), &provider, &request, false, idle, &CancellationToken::new(), &mut |_| {}).await.map_err(|e| e.to_string())?;
     Some(done.content.trim().to_string()).filter(|s| !s.is_empty()).ok_or_else(|| "The model returned an empty answer.".to_string())
-}
-
-/// A refusal because the conversation does not fit the context window: the tokens the request had and the window the
-/// server has, when its message says them ("115485 tokens exceeds the 95232-token context window").
-pub fn context_overflow(error: &ProviderError) -> Option<(Option<u64>, Option<u64>)> {
-    let (status, message) = match error {
-        ProviderError::Http { status, message } => (*status, message.as_str()),
-        ProviderError::Other(message) => (0, message.as_str()),
-        ProviderError::Cancelled => return None,
-    };
-    if status == 429 || status >= 500 {
-        return None;
-    }
-    let lower = message.to_lowercase();
-    let says = ["message too long", "prompt is too long", "context length", "context_length", "context window", "context size", "maximum context", "too many tokens", "exceeds the available context", "input is too long", "reduce the length"].iter().any(|k| lower.contains(k));
-    if !says {
-        return None;
-    }
-    let mut numbers: Vec<u64> = regex::Regex::new(r"\d[\d,]{3,}").unwrap().find_iter(message).filter_map(|m| m.as_str().replace(',', "").parse().ok()).collect();
-    numbers.retain(|n| *n >= 1000);
-    numbers.dedup();
-    Some(match numbers.as_slice() {
-        [a, b, ..] => (Some(*a.max(b)), Some(*a.min(b))),
-        [a] => (None, Some(*a)),
-        [] => (None, None),
-    })
-}
-
-fn message_tokens(message: &Value) -> u64 {
-    estimate_tokens(&message.to_string())
-}
-
-/// The text the user typed with what they attached: pasted text and picked page elements travel as content, files and
-/// folders as paths the agent reads itself.
-pub fn build_user_content(prompt: &str, attachments: &[Value]) -> String {
-    let mut out = prompt.to_string();
-    for attachment in attachments {
-        let path = attachment["path"].as_str().unwrap_or("");
-        match (attachment["kind"].as_str().unwrap_or("file"), attachment["content"].as_str().filter(|c| !c.is_empty())) {
-            ("pasted-text" | "element", Some(content)) => out.push_str(&format!("\n\n<attachment kind=\"{}\" name=\"{path}\">\n{content}\n</attachment>", attachment["kind"].as_str().unwrap_or("text"))),
-            ("folder", _) => out.push_str(&format!("\n\nAttached folder: {path} (list it with list_directory)")),
-            (_, Some(content)) => out.push_str(&format!("\n\n<attachment kind=\"file\" name=\"{path}\">\n{content}\n</attachment>")),
-            (_, None) if !path.is_empty() => out.push_str(&format!("\n\nAttached file: {path} (read it with read_file)")),
-            _ => {}
-        }
-    }
-    out
 }
 
 impl Agent {
@@ -627,8 +331,8 @@ impl Agent {
         let mut tools = self.tools_now(&mode);
         let mut offered: HashSet<String> = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
         let max_steps = match self.options.subagent {
-            Some(SubagentType::Explore) => EXPLORE_MAX_STEPS,
-            Some(SubagentType::GeneralPurpose) => SUBAGENT_MAX_STEPS,
+            Some(SubagentType::Explore) => explore_max_steps(&self.settings),
+            Some(SubagentType::GeneralPurpose) => subagent_max_steps(&self.settings),
             None => self.settings["maxIterations"].as_u64().unwrap_or(160).max(1) as usize,
         };
         let (mut failures, mut empty_nudges, mut length_recoveries) = (0u32, 0u32, 0u32);
@@ -645,10 +349,10 @@ impl Agent {
             if step >= max_steps && forced_answer.is_empty() {
                 forced_answer = format!("You reached the step limit of {max_steps} steps for this request.");
             }
-            if failures >= MAX_CONSECUTIVE_FAILURES && forced_answer.is_empty() {
+            if failures >= max_consecutive_failures(&self.settings) && forced_answer.is_empty() {
                 forced_answer = format!("The last {failures} tool calls all failed.");
             }
-            if repeat_strikes >= MAX_REPEAT_STRIKES && forced_answer.is_empty() {
+            if repeat_strikes >= max_repeat_strikes(&self.settings) && forced_answer.is_empty() {
                 forced_answer = "You kept repeating tool calls whose results you already have.".into();
                 host.thinking("The model keeps repeating identical tool calls; asking it to answer with what it has already gathered.", false);
             }
@@ -713,7 +417,7 @@ impl Agent {
                 Err(ProviderError::Cancelled) => return Self::stopped(host),
                 // The server refused the request as too long: squeeze the conversation (compact it, then cut the
                 // biggest messages) and send it again, up to a few rounds, each one tighter.
-                Err(error) if overflow_rounds < MAX_OVERFLOW_ROUNDS && context_overflow(&error).is_some() => {
+                Err(error) if overflow_rounds < max_overflow_rounds(&self.settings) && context_overflow(&error).is_some() => {
                     let (used, limit) = context_overflow(&error).unwrap_or((None, None));
                     overflow_rounds += 1;
                     if let Some(limit) = limit {
@@ -724,7 +428,8 @@ impl Agent {
                         _ => 0.7,
                     };
                     squeeze *= ratio;
-                    host.thinking(&format!("The conversation does not fit the model's context window{}. Compacting it and trying again ({overflow_rounds}/{MAX_OVERFLOW_ROUNDS}).", match (used, limit) { (Some(u), Some(l)) => format!(" ({u} tokens, the window is {l})"), _ => String::new() }), false);
+                    let overflow_limit = max_overflow_rounds(&self.settings);
+                    host.thinking(&format!("The conversation does not fit the model's context window{}. Compacting it and trying again ({overflow_rounds}/{overflow_limit}).", match (used, limit) { (Some(u), Some(l)) => format!(" ({u} tokens, the window is {l})"), _ => String::new() }), false);
                     step = step.saturating_sub(1);
                     continue;
                 }
@@ -783,7 +488,7 @@ impl Agent {
                 }
                 if completion.content.trim().is_empty() {
                     empty_nudges += 1;
-                    if empty_nudges > MAX_EMPTY_NUDGES {
+                    if empty_nudges > max_empty_nudges(&self.settings) {
                         host.error("The model answered with nothing, three times in a row. Try again, or choose another model in Settings.");
                         host.status("error");
                         return;
@@ -791,7 +496,7 @@ impl Agent {
                     self.history.push(json!({ "role": "user", "content": "<system-reminder>Your last reply was empty. Continue the task, or give the final answer.</system-reminder>" }));
                     continue;
                 }
-                if completion.stop_reason == "length" && length_recoveries < MAX_LENGTH_RECOVERIES {
+                if completion.stop_reason == "length" && length_recoveries < max_length_recoveries(&self.settings) {
                     length_recoveries += 1;
                     self.history.push(json!({ "role": "user", "content": "<system-reminder>Your reply was cut off at the output limit. Continue exactly where it stopped, in shorter pieces.</system-reminder>" }));
                     continue;
@@ -810,13 +515,14 @@ impl Agent {
                 // An active goal keeps the agent going until it is complete, blocked or paused.
                 if self.options.subagent.is_none() {
                     if let Some(goal) = self.executor.active_goal() {
-                        if goal_rounds < MAX_GOAL_ROUNDS {
+                        if goal_rounds < max_goal_rounds(&self.settings) {
                             goal_rounds += 1;
-                            host.thinking(&format!("The goal is not complete yet; continuing ({goal_rounds}/{MAX_GOAL_ROUNDS})."), false);
+                            let goal_limit = max_goal_rounds(&self.settings);
+                            host.thinking(&format!("The goal is not complete yet; continuing ({goal_rounds}/{goal_limit})."), false);
                             self.history.push(json!({ "role": "user", "content": format!("The goal is still active: {goal}\nContinue working toward it with the tools. When it is met and verified, call goal with action \"complete\" and a reason saying what you checked and what it showed; if you need something only the user can give, call goal with action \"blocked\" and say what you need.") }));
                             continue;
                         }
-                        host.agent_message(&format!("The goal was not marked complete after {MAX_GOAL_ROUNDS} rounds, so I am stopping here. Write \"continue\" to keep going."), false, None);
+                        host.agent_message(&format!("The goal was not marked complete after {} rounds, so I am stopping here. Write \"continue\" to keep going.", max_goal_rounds(&self.settings)), false, None);
                     }
                 }
                 break;
@@ -824,8 +530,9 @@ impl Agent {
 
             let cut_off = completion.stop_reason == "length";
             let mut calls = completion.tool_calls;
-            let skipped = calls.len().saturating_sub(MAX_TOOL_CALLS_PER_RESPONSE);
-            calls.truncate(MAX_TOOL_CALLS_PER_RESPONSE);
+            let tool_limit = max_tool_calls_per_response(&self.settings) as usize;
+            let skipped = calls.len().saturating_sub(tool_limit);
+            calls.truncate(tool_limit);
             let mut mode_switch: Option<String> = None;
             let mut round_images: Vec<(String, String)> = Vec::new();
             let mut pending: std::collections::VecDeque<ToolCall> = calls.into();
@@ -907,7 +614,7 @@ impl Agent {
                 self.history.push(json!({ "role": "user", "content": parts }));
             }
             if skipped > 0 {
-                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{skipped} more tool calls in your last reply were not run (the limit is {MAX_TOOL_CALLS_PER_RESPONSE} per reply). Call only what you need next.</system-reminder>") }));
+                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{skipped} more tool calls in your last reply were not run (the limit is {tool_limit} per reply). Call only what you need next.</system-reminder>") }));
             }
             if let Some(next) = mode_switch {
                 mode = next;
@@ -976,9 +683,10 @@ impl Agent {
             };
             match complete(&self.client, &provider, request, stream, idle, cancel, &mut on_delta).await {
                 Ok(done) => return Ok(done),
-                Err(error) if error.retryable() && context_overflow(&error).is_none() && attempt < MAX_PROVIDER_RETRIES => {
+                Err(error) if error.retryable() && context_overflow(&error).is_none() && attempt < max_provider_retries(&self.settings) => {
                     attempt += 1;
-                    host.thinking(&format!("The model server failed ({error}). Trying again ({attempt}/{MAX_PROVIDER_RETRIES})..."), false);
+                    let retry_limit = max_provider_retries(&self.settings);
+                    host.thinking(&format!("The model server failed ({error}). Trying again ({attempt}/{retry_limit})..."), false);
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                         _ = tokio::time::sleep(self.options.retry_base * 2u32.pow(attempt - 1)) => {}
@@ -1031,7 +739,7 @@ impl Agent {
         // The same call again and again with the same result: hand back the earlier result and say to move on.
         let shell = call.name == "run_terminal";
         let signature = Self::call_signature(call);
-        let limit = if shell { MAX_IDENTICAL_SHELL_CALLS } else { MAX_IDENTICAL_CALLS };
+        let limit = if shell { max_identical_shell_calls(&self.settings) } else { max_identical_calls(&self.settings) };
         if let Some((count, last, generation)) = self.call_counts.get(&signature) {
             // A shell command is only a repeat when nothing that could change it ran since the last one.
             let stale = shell && *generation != self.state_generation;
@@ -1107,7 +815,7 @@ impl Agent {
             return result;
         }
         let question = call.parameters["prompt"].as_str().map(str::trim).unwrap_or("");
-        if !question.is_empty() && result.output.chars().count() > WEB_SUMMARY_THRESHOLD {
+        if !question.is_empty() && result.output.chars().count() > web_summary_threshold(&self.settings) {
             let page: String = result.output.chars().take(200_000).collect();
             result.output = self.summarize(&page, question, cancel).await.unwrap_or_else(|| page.chars().take(20_000).collect());
         }

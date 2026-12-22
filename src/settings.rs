@@ -40,6 +40,22 @@ pub fn default_settings() -> Value {
     map.insert("capToolRound".into(), json!(true));
     map.insert("turnSnapshots".into(), json!(true));
     map.insert("scrubShellEnvironment".into(), json!(false));
+    map.insert("maxIdenticalCalls".into(), json!(10));
+    map.insert("maxIdenticalShellCalls".into(), json!(4));
+    map.insert("maxConsecutiveFailures".into(), json!(10));
+    map.insert("maxRepeatStrikes".into(), json!(2));
+    map.insert("maxToolCallsPerResponse".into(), json!(16));
+    map.insert("maxProviderRetries".into(), json!(4));
+    map.insert("maxLengthRecoveries".into(), json!(3));
+    map.insert("maxEmptyNudges".into(), json!(2));
+    map.insert("maxOverflowRounds".into(), json!(4));
+    map.insert("maxGoalRounds".into(), json!(6));
+    map.insert("webSummaryThreshold".into(), json!(12000));
+    map.insert("exploreMaxSteps".into(), json!(30));
+    map.insert("subagentMaxSteps".into(), json!(60));
+    map.insert("shellOutputCharLimit".into(), json!(30000));
+    map.insert("defaultShellTimeoutMs".into(), json!(120000));
+    map.insert("maxShellTimeoutMs".into(), json!(600000));
     map.insert("redaction".into(), json!({
         "enabled": true, "externalOnly": true,
         "categories": { "apiKeys": true, "privateKeys": true, "connectionStrings": true, "envValues": true, "email": false, "phone": false, "iban": false, "cnp": false, "card": false, "entropy": true },
@@ -75,12 +91,47 @@ pub fn normalize(mut settings: Value) -> Value {
     let timeout = number(&settings, "timeoutSeconds", 30.0).clamp(1.0, 600.0);
     let keep = number(&settings, "keepRecentMessages", 8.0).clamp(2.0, 64.0) as u64;
     let strategy = settings["contextCompactionStrategy"].as_str().unwrap_or("clear").to_string();
+    let clamp_u32 = |key: &str, fallback: u32, min: u32, max: u32| -> u32 {
+        number(&settings, key, fallback as f64).clamp(min as f64, max as f64) as u32
+    };
+    let max_identical = clamp_u32("maxIdenticalCalls", 10, 1, 50);
+    let max_identical_shell = clamp_u32("maxIdenticalShellCalls", 4, 1, 20);
+    let max_consecutive_failures = clamp_u32("maxConsecutiveFailures", 10, 1, 50);
+    let max_repeat_strikes = clamp_u32("maxRepeatStrikes", 2, 1, 10);
+    let max_tool_calls = clamp_u32("maxToolCallsPerResponse", 16, 1, 64);
+    let max_provider_retries = clamp_u32("maxProviderRetries", 4, 0, 20);
+    let max_length_recoveries = clamp_u32("maxLengthRecoveries", 3, 0, 10);
+    let max_empty_nudges = clamp_u32("maxEmptyNudges", 2, 0, 10);
+    let max_overflow_rounds = clamp_u32("maxOverflowRounds", 4, 0, 20);
+    let max_goal_rounds = clamp_u32("maxGoalRounds", 6, 0, 50);
+    let web_summary_threshold = clamp_u32("webSummaryThreshold", 12000, 1000, 100000);
+    let explore_max_steps = clamp_u32("exploreMaxSteps", 30, 1, 200);
+    let subagent_max_steps = clamp_u32("subagentMaxSteps", 60, 1, 500);
+    let shell_output_char_limit = clamp_u32("shellOutputCharLimit", 30000, 1000, 500000);
+    let default_shell_timeout = clamp_u32("defaultShellTimeoutMs", 120000, 1000, 600000);
+    let max_shell_timeout = clamp_u32("maxShellTimeoutMs", 600000, 1000, 3600000);
     if let Some(map) = settings.as_object_mut() {
         map.insert("maxIterations".into(), json!(iterations.clamp(1.0, cap) as u64));
         map.insert("contextCompactionThreshold".into(), json!(threshold));
         map.insert("timeoutSeconds".into(), json!(timeout as u64));
         map.insert("keepRecentMessages".into(), json!(keep));
         map.insert("contextCompactionStrategy".into(), json!(if strategy == "drop" { "drop" } else { "clear" }));
+        map.insert("maxIdenticalCalls".into(), json!(max_identical));
+        map.insert("maxIdenticalShellCalls".into(), json!(max_identical_shell));
+        map.insert("maxConsecutiveFailures".into(), json!(max_consecutive_failures));
+        map.insert("maxRepeatStrikes".into(), json!(max_repeat_strikes));
+        map.insert("maxToolCallsPerResponse".into(), json!(max_tool_calls));
+        map.insert("maxProviderRetries".into(), json!(max_provider_retries));
+        map.insert("maxLengthRecoveries".into(), json!(max_length_recoveries));
+        map.insert("maxEmptyNudges".into(), json!(max_empty_nudges));
+        map.insert("maxOverflowRounds".into(), json!(max_overflow_rounds));
+        map.insert("maxGoalRounds".into(), json!(max_goal_rounds));
+        map.insert("webSummaryThreshold".into(), json!(web_summary_threshold));
+        map.insert("exploreMaxSteps".into(), json!(explore_max_steps));
+        map.insert("subagentMaxSteps".into(), json!(subagent_max_steps));
+        map.insert("shellOutputCharLimit".into(), json!(shell_output_char_limit));
+        map.insert("defaultShellTimeoutMs".into(), json!(default_shell_timeout));
+        map.insert("maxShellTimeoutMs".into(), json!(max_shell_timeout));
         let mut counter = 0u32;
         if let Some(Value::Array(providers)) = map.get_mut("providers") {
             for provider in providers.iter_mut() {
@@ -188,6 +239,27 @@ pub fn compact_tool_output(settings: &Value) -> bool {
 pub fn file_part_lines(output_tokens: u64) -> u64 {
     (((output_tokens as f64 * 0.4) / 10.0 / 50.0).round() as u64 * 50).clamp(150, 1000)
 }
+
+fn u32_setting(settings: &Value, key: &str, fallback: u32) -> u32 {
+    settings[key].as_u64().unwrap_or(fallback as u64) as u32
+}
+
+pub fn max_identical_calls(settings: &Value) -> u32 { u32_setting(settings, "maxIdenticalCalls", 10) }
+pub fn max_identical_shell_calls(settings: &Value) -> u32 { u32_setting(settings, "maxIdenticalShellCalls", 4) }
+pub fn max_consecutive_failures(settings: &Value) -> u32 { u32_setting(settings, "maxConsecutiveFailures", 10) }
+pub fn max_repeat_strikes(settings: &Value) -> u32 { u32_setting(settings, "maxRepeatStrikes", 2) }
+pub fn max_tool_calls_per_response(settings: &Value) -> u32 { u32_setting(settings, "maxToolCallsPerResponse", 16) }
+pub fn max_provider_retries(settings: &Value) -> u32 { u32_setting(settings, "maxProviderRetries", 4) }
+pub fn max_length_recoveries(settings: &Value) -> u32 { u32_setting(settings, "maxLengthRecoveries", 3) }
+pub fn max_empty_nudges(settings: &Value) -> u32 { u32_setting(settings, "maxEmptyNudges", 2) }
+pub fn max_overflow_rounds(settings: &Value) -> u32 { u32_setting(settings, "maxOverflowRounds", 4) }
+pub fn max_goal_rounds(settings: &Value) -> u32 { u32_setting(settings, "maxGoalRounds", 6) }
+pub fn web_summary_threshold(settings: &Value) -> usize { u32_setting(settings, "webSummaryThreshold", 12000) as usize }
+pub fn explore_max_steps(settings: &Value) -> usize { u32_setting(settings, "exploreMaxSteps", 30) as usize }
+pub fn subagent_max_steps(settings: &Value) -> usize { u32_setting(settings, "subagentMaxSteps", 60) as usize }
+pub fn shell_output_char_limit(settings: &Value) -> usize { u32_setting(settings, "shellOutputCharLimit", 30000) as usize }
+pub fn default_shell_timeout_ms(settings: &Value) -> u64 { u32_setting(settings, "defaultShellTimeoutMs", 120000) as u64 }
+pub fn max_shell_timeout_ms(settings: &Value) -> u64 { u32_setting(settings, "maxShellTimeoutMs", 600000) as u64 }
 
 /// Settings and their API keys: the settings in `state.json` without keys, the keys encrypted in `secrets.enc.json`.
 pub struct SettingsStore {
@@ -326,6 +398,36 @@ mod tests {
         assert_eq!(n["contextCompactionStrategy"], "drop");
         let big = normalize(json!({ "keepRecentMessages": 500 }));
         assert_eq!(big["keepRecentMessages"], 64);
+    }
+
+    #[test]
+    fn agent_limits_are_configurable_and_clamped() {
+        let mut settings = default_settings();
+        assert_eq!(max_identical_calls(&settings), 10);
+        assert_eq!(max_identical_shell_calls(&settings), 4);
+        assert_eq!(max_consecutive_failures(&settings), 10);
+        assert_eq!(max_repeat_strikes(&settings), 2);
+        assert_eq!(max_tool_calls_per_response(&settings), 16);
+        assert_eq!(max_provider_retries(&settings), 4);
+        assert_eq!(max_length_recoveries(&settings), 3);
+        assert_eq!(max_empty_nudges(&settings), 2);
+        assert_eq!(max_overflow_rounds(&settings), 4);
+        assert_eq!(max_goal_rounds(&settings), 6);
+        assert_eq!(web_summary_threshold(&settings), 12000);
+        assert_eq!(explore_max_steps(&settings), 30);
+        assert_eq!(subagent_max_steps(&settings), 60);
+        assert_eq!(shell_output_char_limit(&settings), 30000);
+        assert_eq!(default_shell_timeout_ms(&settings), 120000);
+        assert_eq!(max_shell_timeout_ms(&settings), 600000);
+
+        settings["maxIdenticalCalls"] = json!(999);
+        assert_eq!(normalize(settings.clone())["maxIdenticalCalls"], 50);
+        settings["maxIdenticalCalls"] = json!(0);
+        assert_eq!(normalize(settings.clone())["maxIdenticalCalls"], 1);
+        settings["maxProviderRetries"] = json!(0);
+        assert_eq!(normalize(settings.clone())["maxProviderRetries"], 0);
+        settings["maxShellTimeoutMs"] = json!(9999999);
+        assert_eq!(normalize(settings.clone())["maxShellTimeoutMs"], 3600000);
     }
 
     #[test]

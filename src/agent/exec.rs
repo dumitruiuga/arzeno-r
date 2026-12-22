@@ -12,8 +12,9 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-use super::shell::{assess_command, cap_output, run_shell, BackgroundShells, Decision, DEFAULT_SHELL_TIMEOUT_MS};
+use super::shell::{assess_command, cap_output, run_shell, BackgroundShells, Decision};
 use crate::provider::ToolCall;
+use crate::settings::{default_shell_timeout_ms, max_shell_timeout_ms};
 use crate::server::file_service::FileService;
 
 pub const READ_DEFAULT_LINE_LIMIT: usize = 2000;
@@ -778,8 +779,9 @@ impl Executor {
                 Err(e) => ToolResult::fail(e),
             };
         }
-        let timeout_ms = p["timeout_ms"].as_u64().filter(|t| *t > 0).or_else(|| p["timeout_seconds"].as_u64().filter(|t| *t > 0).map(|s| s * 1000)).unwrap_or(DEFAULT_SHELL_TIMEOUT_MS);
-        let result = run_shell(command, &cwd, &self.options.env, timeout_ms, cancel, 400_000).await;
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let timeout_ms = p["timeout_ms"].as_u64().filter(|t| *t > 0).or_else(|| p["timeout_seconds"].as_u64().filter(|t| *t > 0).map(|s| s * 1000)).unwrap_or(default_shell_timeout_ms(&settings));
+        let result = run_shell(command, &cwd, &self.options.env, timeout_ms, cancel, 400_000, max_shell_timeout_ms(&settings)).await;
         let body = if result.output.trim().is_empty() { "(no output)".to_string() } else { result.output.trim().to_string() };
         let failed = |error: String| ToolResult { success: false, output: body.clone(), error: Some(error), ..Default::default() };
         if result.interrupted {

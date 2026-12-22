@@ -35,7 +35,7 @@ pub struct Assessment {
 fn deny_patterns() -> &'static Vec<(Regex, &'static str)> {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
-        let list: [(&str, &str); 10] = [
+        let list: [(&str, &str); 22] = [
             (r"(?i)\brm\s+(?:-[a-z]*\s+)*-[a-z]*[rf][a-z]*\s+(?:-[a-z]+\s+)*(?:/|~|/\*|\*|\$HOME|[a-z]:\\?)\s*(?:$|[;&|])", "Recursive deletion of a root, home, or wildcard path."),
             (r"(?i)\bremove-item\b[^;&|]*-recurse[^;&|]*\s(?:[a-z]:\\?|\\|/|~|\$env:userprofile)\s*(?:$|[;&|])", "Recursive deletion of a drive or home folder."),
             (r"(?i)\b(?:mkfs(?:\.\w+)?|fdisk|diskpart|format-volume)\b", "Disk formatting or partitioning."),
@@ -46,6 +46,18 @@ fn deny_patterns() -> &'static Vec<(Regex, &'static str)> {
             (r"(?i)\b(?:curl|wget|iwr|invoke-webrequest)\b[^|]*\|\s*(?:ba|z)?sh\b", "Pipes a remote script into a shell."),
             (r"(?i)\b(?:iwr|invoke-webrequest|irm|invoke-restmethod)\b[^|]*\|\s*iex\b", "Pipes a remote script into Invoke-Expression."),
             (r"(?i)\bsudo\b|\bsu\s+-", "Privilege escalation is not available to the agent."),
+            (r"(?i)\brm\s+--no-preserve-root\b", "Recursive deletion that ignores the root safety."),
+            (r"(?i)\bgit\s+push\b[^|;&]*\s(?:--force(?:-with-lease)?|-f)\b", "Force push overwrites remote history."),
+            (r"(?i)\bgit\s+reset\s+--hard\b", "Hard reset discards uncommitted changes."),
+            (r"(?i)\bgit\s+clean\b[^|;&]*-[a-z]*[fdx]", "Git clean deletes untracked files."),
+            (r"(?i)\b(?:psql|mysql|sqlite3|sqlcmd)\b[^|;&]*\bdrop\s+(?:table|database|schema)\b", "Drops a database table, schema or database."),
+            (r"(?i)\bkubectl\s+delete\b", "Deletes cluster resources."),
+            (r"(?i)\bdocker\s+(?:system\s+prune|rm\b|(?:volume|container|image|network)\s+rm)\b", "Removes Docker containers, volumes, images or networks."),
+            (r"(?i)\bterraform\s+destroy\b", "Destroys infrastructure."),
+            (r"(?i)\b(?:npm|pnpm|yarn)\s+publish\b", "Publishes a package to a registry."),
+            (r"(?i)\biptables\b[^|;&]*\s-F\b", "Flushes firewall rules."),
+            (r"(?i)\bkill\s+(?:-[a-z]+\s+)*-9\s+-1\b", "Kills every process."),
+            (r"(?i)\bdel\b[^|;&]*\/s\b", "Recursive deletion on Windows."),
         ];
         list.iter().map(|(p, r)| (Regex::new(p).expect("valid pattern"), *r)).collect()
     })
@@ -264,7 +276,7 @@ async fn pump(mut stream: impl tokio::io::AsyncRead + Unpin, sink: Arc<Mutex<Str
 }
 
 /// Runs one command in a real shell and returns combined stdout/stderr.
-pub async fn run_shell(command: &str, cwd: &Path, env: &[(String, String)], timeout_ms: u64, cancel: &CancellationToken, max_chars: usize) -> ShellResult {
+pub async fn run_shell(command: &str, cwd: &Path, env: &[(String, String)], timeout_ms: u64, cancel: &CancellationToken, max_chars: usize, max_timeout_ms: u64) -> ShellResult {
     let mut child = match build_command(command, cwd, env).spawn() {
         Ok(child) => child,
         Err(error) => return ShellResult { exit_code: None, output: format!("Failed to start shell: {error}"), timed_out: false, interrupted: false },
@@ -275,7 +287,7 @@ pub async fn run_shell(command: &str, cwd: &Path, env: &[(String, String)], time
         child.stderr.take().map(|s| tokio::spawn(pump(s, output.clone(), max_chars))),
     ];
     let pid = child.id();
-    let limit = Duration::from_millis(timeout_ms.clamp(1000, MAX_SHELL_TIMEOUT_MS));
+    let limit = Duration::from_millis(timeout_ms.clamp(1000, max_timeout_ms));
     let (mut timed_out, mut interrupted) = (false, false);
     let status = tokio::select! {
         status = child.wait() => status.ok().and_then(|s| s.code()),
@@ -413,6 +425,30 @@ mod tests {
     }
 
     #[test]
+    fn destructive_git_and_infrastructure_commands_are_refused() {
+        for command in [
+            "rm --no-preserve-root /",
+            "git push --force origin main",
+            "git push -f",
+            "git reset --hard HEAD~1",
+            "git clean -fd",
+            "psql -c \"DROP DATABASE mydb\"",
+            "sqlite3 app.db \"DROP TABLE users\"",
+            "kubectl delete pod web",
+            "docker system prune -a",
+            "docker volume rm data",
+            "docker rm -f web",
+            "terraform destroy -auto-approve",
+            "npm publish",
+            "iptables -F",
+            "kill -9 -1",
+            "del /s /q build",
+        ] {
+            assert_eq!(decision(command), Decision::Deny, "{command}");
+        }
+    }
+
+    #[test]
     fn read_only_commands_need_no_approval() {
         for command in ["git status", "git diff --stat", "git log --oneline | head", "ls -la", "cat a.txt && pwd", "node --version", "npm ls", "git branch -a", "Get-ChildItem src"] {
             assert_eq!(decision(command), Decision::ReadOnly, "{command}");
@@ -445,9 +481,9 @@ mod tests {
     async fn a_command_runs_and_reports_its_output_and_exit_code() {
         let dir = std::env::temp_dir();
         let cancel = CancellationToken::new();
-        let ok = run_shell("echo hello", &dir, &env(), 20_000, &cancel, 10_000).await;
+        let ok = run_shell("echo hello", &dir, &env(), 20_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
         assert_eq!((ok.exit_code, ok.output.trim()), (Some(0), "hello"));
-        let failed = run_shell("exit 3", &dir, &env(), 20_000, &cancel, 10_000).await;
+        let failed = run_shell("exit 3", &dir, &env(), 20_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
         assert_eq!(failed.exit_code, Some(3));
     }
 
@@ -456,7 +492,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let sleep = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
         let started = Instant::now();
-        let timed = run_shell(sleep, &dir, &env(), 1000, &CancellationToken::new(), 10_000).await;
+        let timed = run_shell(sleep, &dir, &env(), 1000, &CancellationToken::new(), 10_000, MAX_SHELL_TIMEOUT_MS).await;
         assert!(timed.timed_out && started.elapsed() < Duration::from_secs(15));
         let cancel = CancellationToken::new();
         let stopper = cancel.clone();
@@ -464,7 +500,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
             stopper.cancel();
         });
-        let stopped = run_shell(sleep, &dir, &env(), 60_000, &cancel, 10_000).await;
+        let stopped = run_shell(sleep, &dir, &env(), 60_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
         assert!(stopped.interrupted);
     }
 

@@ -2,9 +2,13 @@
 
 pub mod attachments;
 pub mod browser;
+pub mod context;
 pub mod exec;
 pub mod hooks;
+pub mod host;
 pub mod mcp;
+pub mod output;
+pub mod overflow;
 pub mod prompt;
 pub mod run;
 pub mod shell;
