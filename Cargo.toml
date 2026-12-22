@@ -1,6 +1,6 @@
 [package]
 name = "arzeno"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Arzeno: an autonomous coding agent that reads, edits, runs and verifies your code, with you approving every change."
 license-file = "LICENSE"

@@ -1,5 +1,5 @@
 # Release: runs on a version tag (v0.1.0). Publishes the server binaries (the VS Code extension is left out for now)
-# and the Docker image (ghcr.io). The release stays a draft until you publish it by hand.
+# and the Docker image (ghcr.io). The release is a draft until every job has finished, then it is published.
 # Needs no secrets: the image goes to ghcr.io with the workflow's own token.
 name: Release
 
@@ -151,3 +151,16 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  publish-release:
+    name: Publish the release
+    # Only when every binary and the image succeeded; otherwise it stays a draft.
+    if: ${{ always() && github.ref_type == 'tag' && needs.server.result == 'success' && needs.image.result == 'success' }}
+    needs: [server, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: gh release edit "$GITHUB_REF_NAME" --draft=false
