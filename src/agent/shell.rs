@@ -12,6 +12,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use super::sandbox::{self, Confinement};
+
 pub const SHELL_OUTPUT_CHAR_LIMIT: usize = 30_000;
 pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
@@ -192,11 +194,19 @@ pub fn describe_shell() -> String {
     resolve_shell().name.clone()
 }
 
+/// Unconfined: for what the user configured (hooks). The agent's own commands go through `build_confined`.
 pub(crate) fn build_command(command: &str, cwd: &Path, env: &[(String, String)]) -> Command {
+    build_confined(command, cwd, env, &Confinement::default())
+}
+
+fn build_confined(command: &str, cwd: &Path, env: &[(String, String)], confinement: &Confinement) -> Command {
     let shell = resolve_shell();
-    let mut cmd = Command::new(&shell.program);
-    cmd.args(&shell.prefix_args).arg(format!("{}{command}", shell.utf8_prefix));
-    cmd.current_dir(cwd).env_clear().envs(env.iter().cloned());
+    let mut args = shell.prefix_args.clone();
+    args.push(format!("{}{command}", shell.utf8_prefix));
+    let (program, args) = confinement.wrap(&shell.program, args, cwd);
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd.current_dir(cwd).env_clear().envs(confinement.environment(env));
     cmd.env("CI", std::env::var("CI").unwrap_or_else(|_| "1".into())).env("GIT_TERMINAL_PROMPT", "0").env("NO_COLOR", "1").env("FORCE_COLOR", "0");
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     crate::identity::apply_tokio(&mut cmd);
@@ -211,14 +221,18 @@ pub(crate) fn build_command(command: &str, cwd: &Path, env: &[(String, String)])
 /// persist between commands. No terminal: programs that take over the screen do not work.
 pub fn interactive_command(cwd: &Path, env: &[(String, String)]) -> Command {
     let shell = resolve_shell();
-    let mut cmd = Command::new(&shell.program);
-    if cfg!(windows) {
-        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"]);
+    let args: &[&str] = if cfg!(windows) {
+        &["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"]
     } else if shell.program.ends_with("zsh") {
-        cmd.args(["-f", "-s"]);
+        &["-f", "-s"]
     } else {
-        cmd.args(["--norc", "--noprofile", "-s"]);
-    }
+        &["--norc", "--noprofile", "-s"]
+    };
+    // The user's shell is sandboxed like the agent's commands, but keeps the whole environment.
+    let confinement = Confinement { mode: sandbox::last_mode(), workspace: cwd.to_path_buf(), scrub: false };
+    let (program, args) = confinement.wrap(&shell.program, args.iter().map(|a| a.to_string()).collect(), cwd);
+    let mut cmd = Command::new(program);
+    cmd.args(args);
     cmd.current_dir(cwd).env_clear().envs(env.iter().cloned());
     cmd.env("TERM", "dumb").env("NO_COLOR", "1").env("PS1", "").env("GIT_TERMINAL_PROMPT", "0");
     cmd.kill_on_drop(true);
@@ -276,8 +290,9 @@ async fn pump(mut stream: impl tokio::io::AsyncRead + Unpin, sink: Arc<Mutex<Str
 }
 
 /// Runs one command in a real shell and returns combined stdout/stderr.
-pub async fn run_shell(command: &str, cwd: &Path, env: &[(String, String)], timeout_ms: u64, cancel: &CancellationToken, max_chars: usize, max_timeout_ms: u64) -> ShellResult {
-    let mut child = match build_command(command, cwd, env).spawn() {
+#[allow(clippy::too_many_arguments)]
+pub async fn run_shell(command: &str, cwd: &Path, env: &[(String, String)], confinement: &Confinement, timeout_ms: u64, cancel: &CancellationToken, max_chars: usize, max_timeout_ms: u64) -> ShellResult {
+    let mut child = match build_confined(command, cwd, env, confinement).spawn() {
         Ok(child) => child,
         Err(error) => return ShellResult { exit_code: None, output: format!("Failed to start shell: {error}"), timed_out: false, interrupted: false },
     };
@@ -320,8 +335,8 @@ pub struct BackgroundShells {
 }
 
 impl BackgroundShells {
-    pub fn start(&self, command: &str, cwd: &Path, env: &[(String, String)], owner: &str) -> Result<String, String> {
-        let mut child = build_command(command, cwd, env).spawn().map_err(|e| format!("Failed to start shell: {e}"))?;
+    pub fn start(&self, command: &str, cwd: &Path, env: &[(String, String)], confinement: &Confinement, owner: &str) -> Result<String, String> {
+        let mut child = build_confined(command, cwd, env, confinement).spawn().map_err(|e| format!("Failed to start shell: {e}"))?;
         let output = Arc::new(Mutex::new(String::new()));
         for stream in [child.stdout.take().map(|s| tokio::spawn(pump(s, output.clone(), 250_000))), child.stderr.take().map(|s| tokio::spawn(pump(s, output.clone(), 250_000)))].into_iter().flatten() {
             drop(stream);
@@ -481,9 +496,9 @@ mod tests {
     async fn a_command_runs_and_reports_its_output_and_exit_code() {
         let dir = std::env::temp_dir();
         let cancel = CancellationToken::new();
-        let ok = run_shell("echo hello", &dir, &env(), 20_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
+        let ok = run_shell("echo hello", &dir, &env(), &Confinement::default(), 20_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
         assert_eq!((ok.exit_code, ok.output.trim()), (Some(0), "hello"));
-        let failed = run_shell("exit 3", &dir, &env(), 20_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
+        let failed = run_shell("exit 3", &dir, &env(), &Confinement::default(), 20_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
         assert_eq!(failed.exit_code, Some(3));
     }
 
@@ -492,7 +507,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let sleep = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
         let started = Instant::now();
-        let timed = run_shell(sleep, &dir, &env(), 1000, &CancellationToken::new(), 10_000, MAX_SHELL_TIMEOUT_MS).await;
+        let timed = run_shell(sleep, &dir, &env(), &Confinement::default(), 1000, &CancellationToken::new(), 10_000, MAX_SHELL_TIMEOUT_MS).await;
         assert!(timed.timed_out && started.elapsed() < Duration::from_secs(15));
         let cancel = CancellationToken::new();
         let stopper = cancel.clone();
@@ -500,7 +515,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
             stopper.cancel();
         });
-        let stopped = run_shell(sleep, &dir, &env(), 60_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
+        let stopped = run_shell(sleep, &dir, &env(), &Confinement::default(), 60_000, &cancel, 10_000, MAX_SHELL_TIMEOUT_MS).await;
         assert!(stopped.interrupted);
     }
 
@@ -509,7 +524,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let shells = BackgroundShells::default();
         let command = if cfg!(windows) { "echo started; Start-Sleep -Seconds 30" } else { "echo started; sleep 30" };
-        let id = shells.start(command, &dir, &env(), "conv1").unwrap();
+        let id = shells.start(command, &dir, &env(), &Confinement::default(), "conv1").unwrap();
         assert_eq!(id, "shell_1");
         let mut text = String::new();
         for _ in 0..40 {

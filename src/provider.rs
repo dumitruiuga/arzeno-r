@@ -543,7 +543,8 @@ pub async fn complete(
     }
     let mut collector = if anthropic { Collector::Anthropic(AnthropicAccumulator::default()) } else { Collector::OpenAi(Accumulator::default()) };
     let mut bytes = response.bytes_stream();
-    let mut buffer = String::new();
+    // Bytes until a whole line is there: a chunk may end in the middle of a letter.
+    let mut buffer: Vec<u8> = Vec::new();
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -555,9 +556,10 @@ pub async fn complete(
             Ok(Some(Err(error))) => return Err(ProviderError::Other(format!("The connection broke: {error}"))),
             Ok(Some(Ok(chunk))) => chunk,
         };
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(newline) = buffer.find('\n') {
-            let line: String = buffer.drain(..=newline).collect();
+        buffer.extend_from_slice(&chunk);
+        while let Some(newline) = buffer.iter().position(|b| *b == b'\n') {
+            let bytes: Vec<u8> = buffer.drain(..=newline).collect();
+            let line = String::from_utf8_lossy(&bytes);
             let line = line.trim();
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();

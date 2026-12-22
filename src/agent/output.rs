@@ -132,7 +132,7 @@ pub fn deferred_result_ids(contents: &[(String, String)], read_only: &HashSet<St
             deferred.insert(id.clone());
             continue;
         }
-        remaining -= text.chars().count() as u64;
+        remaining = remaining.saturating_sub(text.chars().count() as u64);
         kept += 1;
     }
     deferred

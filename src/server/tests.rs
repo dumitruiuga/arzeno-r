@@ -598,3 +598,139 @@ async fn the_projects_page_searches_deletes_and_opens_conversations() {
     assert_eq!(send(&h.router, post("/api/projects/demo/conversation", json!({ "conversationId": "c1" })).cookie(&jar)).await.status, StatusCode::OK);
     assert_eq!(send(&h.router, post("/api/projects/nope/conversation", json!({ "conversationId": "c1" })).cookie(&jar)).await.status, StatusCode::NOT_FOUND);
 }
+
+// ===== Open sockets =====
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The harness's router on a real port, for the WebSocket.
+async fn listen(h: &Harness) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = h.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    address
+}
+
+async fn open_page(address: std::net::SocketAddr, jar: &str) -> Socket {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{address}/ws?project=demo").into_client_request().unwrap();
+    request.headers_mut().insert(header::ORIGIN, format!("http://{address}").parse().unwrap());
+    request.headers_mut().insert(header::COOKIE, jar.parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    // Answered by the socket's own loop: it is running.
+    say(&mut socket, json!({ "ch": "hb" })).await;
+    until(&mut socket, |v| v["ch"] == "hb").await;
+    socket
+}
+
+async fn say(socket: &mut Socket, value: Value) {
+    use futures::SinkExt;
+    socket.send(tokio_tungstenite::tungstenite::Message::Text(value.to_string().into())).await.unwrap();
+}
+
+/// Reads until a message matches (`Ok`) or the server closes the socket (`Err` with the code and reason).
+async fn read(socket: &mut Socket, wanted: impl Fn(&Value) -> bool) -> Result<Value, (u16, String)> {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let work = async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if wanted(&value) {
+                        return Ok(value);
+                    }
+                }
+                Some(Ok(Message::Close(Some(frame)))) => return Err((u16::from(frame.code), frame.reason.to_string())),
+                Some(Ok(_)) => {}
+                other => panic!("the socket ended without a close frame: {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), work).await.expect("no answer from the server")
+}
+
+async fn until(socket: &mut Socket, wanted: impl Fn(&Value) -> bool) -> Value {
+    read(socket, wanted).await.expect("closed")
+}
+
+async fn closed(socket: &mut Socket) -> (u16, String) {
+    read(socket, |_| false).await.unwrap_err()
+}
+
+async fn log_in(h: &Harness) -> String {
+    let reply = send(&h.router, post("/api/auth/login", json!({ "username": "admin", "password": PASSWORD }))).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    reply.cookies()
+}
+
+#[tokio::test]
+async fn signing_out_and_changing_the_password_close_open_sockets() {
+    let h = harness("ws-close");
+    let first = sign_in(&h).await;
+    let second = log_in(&h).await;
+    let address = listen(&h).await;
+    let (mut one, mut two) = (open_page(address, &first).await, open_page(address, &second).await);
+
+    assert_eq!(send(&h.router, post("/api/auth/logout", json!({})).cookie(&first)).await.status, StatusCode::OK);
+    assert_eq!(closed(&mut one).await, (4401, "Signed out".to_string()));
+    // The other session's page stays.
+    say(&mut two, json!({ "ch": "hb" })).await;
+    until(&mut two, |v| v["ch"] == "hb").await;
+
+    let changed = send(&h.router, post("/api/auth/password", json!({ "current": PASSWORD, "next": "another long passphrase here" })).cookie(&second)).await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.json());
+    assert_eq!(closed(&mut two).await, (4401, "Password changed".to_string()));
+
+    let mut three = open_page(address, &changed.cookies()).await;
+    assert_eq!(send(&h.router, post("/api/auth/logout-all", json!({})).cookie(&changed.cookies())).await.status, StatusCode::OK);
+    assert_eq!(closed(&mut three).await, (4401, "Signed out everywhere".to_string()));
+}
+
+/// The saved conversations in `state.json`.
+fn saved_history(h: &Harness) -> bool {
+    std::fs::read_to_string(h.root.join("data").join("state.json")).unwrap_or_default().contains("arzeno.conversations.")
+}
+
+#[tokio::test]
+async fn a_deleted_history_is_not_saved_again_by_open_pages() {
+    let h = harness("ws-history");
+    let jar = sign_in(&h).await;
+    let address = listen(&h).await;
+    let mut page = open_page(address, &jar).await;
+    say(&mut page, json!({ "ch": "chat", "msg": { "type": "new-conversation" } })).await;
+    until(&mut page, |v| v["msg"]["type"] == "conversation-list").await;
+    assert!(saved_history(&h));
+
+    let found = send(&h.router, get("/api/search").cookie(&jar)).await.json();
+    let id = found["projects"][0]["workspaceId"].as_str().unwrap().to_string();
+    assert_eq!(send(&h.router, post("/api/history/delete", json!({ "workspaceId": id })).cookie(&jar)).await.status, StatusCode::OK);
+    let navigate = until(&mut page, |v| v["msg"]["type"] == "navigate").await;
+    assert_eq!(navigate, json!({ "ch": "srv", "msg": { "type": "navigate", "project": "demo" } }));
+
+    say(&mut page, json!({ "ch": "chat", "msg": { "type": "new-conversation" } })).await;
+    say(&mut page, json!({ "ch": "hb" })).await;
+    until(&mut page, |v| v["ch"] == "hb").await;
+    assert!(!saved_history(&h));
+
+    // A trashed project sends its pages home.
+    let mut page = open_page(address, &jar).await;
+    assert_eq!(send(&h.router, delete("/api/projects/demo").cookie(&jar)).await.status, StatusCode::OK);
+    let navigate = until(&mut page, |v| v["msg"]["type"] == "navigate").await;
+    assert_eq!(navigate, json!({ "ch": "srv", "msg": { "type": "navigate" } }));
+}
+
+#[tokio::test]
+async fn git_hooks_do_not_see_the_server_settings() {
+    std::env::set_var("ARZENO_GIT_ENV_PROBE", "secret");
+    let root = std::env::temp_dir().join(format!("arzeno-git-env-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let git = super::git::GitService::new(root.join("home")).with_temp(root.join("tmp"));
+    // A shell alias runs with the environment a hook would get.
+    let shown = git.run(&root, &["-c", "alias.showenv=!env", "showenv"], std::time::Duration::from_secs(60)).await.unwrap();
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    assert!(shown.stdout.contains("GIT_TERMINAL_PROMPT=0"), "{}", shown.stdout);
+    assert!(!shown.stdout.contains("ARZENO_"), "{}", shown.stdout);
+    let _ = std::fs::remove_dir_all(&root);
+}

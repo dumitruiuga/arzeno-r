@@ -38,7 +38,7 @@ use crate::server::http::{
     RateLimiter, LOGIN_LIMITS, ONE_TIME_PASSWORD_LIMITS,
 };
 use crate::server::git::{GitCredentials, GitService};
-use crate::server::project_hub::ProjectHub;
+use crate::server::project_hub::{PageSignal, ProjectHub};
 
 const JSON_BODY_LIMIT: usize = 1024 * 1024;
 /// Saving from the editor: the largest text the editor takes, plus its JSON wrapping.
@@ -80,7 +80,7 @@ impl ServerState {
     pub fn new(config: ServerConfig, auth: AuthService, hub: ProjectHub) -> Self {
         let cookies = cookie_names(config.allow_insecure_http);
         let config_trash = config.projects_root.join(project_hub::TRASH_FOLDER);
-        let agent_home = config.agent_home.clone();
+        let (agent_home, agent_temp) = (config.agent_home.clone(), config.agent_temp.clone());
         Self {
             config: Arc::new(config),
             auth: Arc::new(Mutex::new(auth)),
@@ -88,7 +88,7 @@ impl ServerState {
             files: FileService::default().with_trash(config_trash),
             archives: archive::ArchiveService::new(FileService::default(), archive::DEFAULT_EXTRACT_LIMITS),
             max_import_bytes: 1024 * 1024 * 1024,
-            git: GitService::new(agent_home.clone()),
+            git: GitService::new(agent_home.clone()).with_temp(agent_temp),
             creds: GitCredentials::new(&agent_home),
             cookies,
             login_limiter: Arc::new(RateLimiter::new(LOGIN_LIMITS)),
@@ -487,11 +487,13 @@ async fn refresh(State(state): State<ServerState>, headers: HeaderMap) -> Respon
 
 async fn logout(State(state): State<ServerState>, Extension(claims): Extension<AccessClaims>) -> Response {
     state.auth().revoke_session(&claims.sid);
+    state.hub.close_pages(|session| session == claims.sid, "Signed out");
     json_with_cookies(json!({ "ok": true }), clear_session_cookies(&state))
 }
 
 async fn logout_all(State(state): State<ServerState>, Extension(addr): Extension<ClientAddr>) -> Response {
     state.auth().revoke_all();
+    state.hub.close_pages(|_| true, "Signed out everywhere");
     eprintln!("server: every session ended from {}", addr.0);
     json_with_cookies(json!({ "ok": true }), clear_session_cookies(&state))
 }
@@ -511,6 +513,7 @@ async fn change_password(State(state): State<ServerState>, Extension(addr): Exte
     .await
     .map_err(|_| ApiError::new(500, "Something went wrong on the server."))?;
     let session = result.map_err(|f| ApiError::new(f.status, f.error))?;
+    state.hub.close_pages(|_| true, "Password changed");
     eprintln!("server: password changed from {}; every other session ended", addr.0);
     Ok(json_with_cookies(json!({ "ok": true }), session_cookies(&state, &session)))
 }
@@ -1031,6 +1034,11 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
     eprintln!("server: chat opened for project {project} by {}", claims.sub);
     let _ = out.send(Message::Text(frame("srv", json!({ "type": "hello", "project": project, "username": claims.sub })).into())).await;
 
+    // Attached before the controller is taken, so a removal in between is not missed. The first session check below
+    // runs at once and covers a sign-out that came before this.
+    let (page, mut signals) = state.hub.attach(&project, &claims.sid);
+    let generation = state.hub.generation(&project);
+
     // What the agent does goes to every page open on the project, unchanged, on the "chat" channel; the answer to
     // this page's own request comes back only here.
     let controller = state.hub.controller(&project);
@@ -1096,8 +1104,23 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
     let mut session_check = tokio::time::interval(SESSION_CHECK);
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut alive = true;
+    // Set when this side closed the socket (the session ended).
+    let mut closed = false;
     loop {
         tokio::select! {
+            // In this order: a closed session has nothing more of its own handled.
+            biased;
+            Some(signal) = signals.recv() => match signal {
+                PageSignal::Send(body) => {
+                    let _ = out.send(Message::Text(frame("srv", body).into())).await;
+                }
+                PageSignal::Close(reason) => {
+                    let close = axum::extract::ws::CloseFrame { code: 4401, reason: reason.into() };
+                    let _ = out.send(Message::Close(Some(close))).await;
+                    closed = true;
+                    break;
+                }
+            },
             incoming = stream.next() => {
                 let Some(Ok(message)) = incoming else { break };
                 alive = true;
@@ -1172,7 +1195,8 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
                             _ => {}
                         }
                         if msg["type"] == "host-dialog-answer" {
-                            if let (Some(controller), Some(id)) = (controller.clone(), msg["id"].as_str()) {
+                            let current = controller.clone().filter(|_| state.hub.generation(&project) == generation);
+                            if let (Some(controller), Some(id)) = (current, msg["id"].as_str()) {
                                 controller.dialog_answer(id, msg["result"].clone());
                             }
                         }
@@ -1180,7 +1204,8 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
                     Some("hb") => { let _ = out.send(Message::Text(r#"{"ch":"hb"}"#.into())).await; }
                     Some("chat") => {
                         let msg = value.get("msg").cloned().unwrap_or(Value::Null);
-                        if let Some(controller) = controller.clone() {
+                        // A removed project's controller is never used again: it would save its conversations anew.
+                        if let Some(controller) = controller.clone().filter(|_| state.hub.generation(&project) == generation) {
                             // Slow requests (a model test, compressing) must not hold up the next message.
                             let slow = matches!(msg.get("type").and_then(Value::as_str), Some("message-action" | "browser-open" | "browser-pick" | "pick-files" | "pick-folder" | "enhance-prompt" | "test-provider" | "list-provider-models" | "compress-context" | "search-store" | "install-store-item" | "check-store-update" | "update-store-item"));
                             if slow {
@@ -1204,11 +1229,13 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
                 if !state.auth().is_session_active(&claims.sid, claims.tv) {
                     let close = axum::extract::ws::CloseFrame { code: 4401, reason: "Session ended".into() };
                     let _ = out.send(Message::Close(Some(close))).await;
+                    closed = true;
                     break;
                 }
             }
         }
     }
+    state.hub.detach(page);
     if let Some(open) = shell.lock().await.take() {
         open.close();
     }
@@ -1218,6 +1245,11 @@ async fn connect(state: ServerState, socket: WebSocket, claims: AccessClaims, pr
     }
     drop(out);
     let _ = writer.await;
+    if closed {
+        // The page answers the close frame: read it (and drop whatever else it sent), or the connection is reset and
+        // the page never learns why.
+        let _ = tokio::time::timeout(Duration::from_secs(5), async { while let Some(Ok(_)) = stream.next().await {} }).await;
+    }
 }
 
 // ===== Start =====

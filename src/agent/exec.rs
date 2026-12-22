@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
+use super::sandbox::{self, Confinement, SandboxMode};
 use super::shell::{assess_command, cap_output, run_shell, BackgroundShells, Decision};
 use crate::provider::ToolCall;
 use crate::settings::{default_shell_timeout_ms, max_shell_timeout_ms};
@@ -282,8 +283,9 @@ impl Executor {
         Self { root, files: FileService::default(), options, read_state: Mutex::new(HashMap::new()), todos: Mutex::new(Vec::new()), settings: Mutex::new(Value::Null), goal: Mutex::new(None) }
     }
 
-    /// The settings the tools read (the web search engine).
+    /// The settings the tools read (the web search engine, the shell's timeouts, sandbox and environment).
     pub fn set_settings(&self, settings: Value) {
+        sandbox::remember_mode(SandboxMode::from_settings(&settings));
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
     }
 
@@ -773,15 +775,19 @@ impl Executor {
             Ok(c) => c,
             Err(e) => return ToolResult::fail(e),
         };
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let confinement = Confinement::from_settings(&settings, &self.root);
+        if let Some(reason) = sandbox::unavailable_reason(confinement.mode) {
+            return ToolResult::fail(reason);
+        }
         if p["run_in_background"] == json!(true) {
-            return match self.options.shells.start(command, &cwd, &self.options.env, &self.options.shell_owner) {
+            return match self.options.shells.start(command, &cwd, &self.options.env, &confinement, &self.options.shell_owner) {
                 Ok(id) => ToolResult::ok(format!("Command running in background with ID: {id}. Use shell_output to read its output and kill_shell to stop it.")),
                 Err(e) => ToolResult::fail(e),
             };
         }
-        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let timeout_ms = p["timeout_ms"].as_u64().filter(|t| *t > 0).or_else(|| p["timeout_seconds"].as_u64().filter(|t| *t > 0).map(|s| s * 1000)).unwrap_or(default_shell_timeout_ms(&settings));
-        let result = run_shell(command, &cwd, &self.options.env, timeout_ms, cancel, 400_000, max_shell_timeout_ms(&settings)).await;
+        let result = run_shell(command, &cwd, &self.options.env, &confinement, timeout_ms, cancel, 400_000, max_shell_timeout_ms(&settings)).await;
         let body = if result.output.trim().is_empty() { "(no output)".to_string() } else { result.output.trim().to_string() };
         let failed = |error: String| ToolResult { success: false, output: body.clone(), error: Some(error), ..Default::default() };
         if result.interrupted {
@@ -1118,6 +1124,33 @@ mod tests {
         assert_eq!(run(&e, "list_directory", json!({})).await.output, "/\n  src/\n  A.txt\n  b.txt");
         assert!(run(&e, "list_directory", json!({ "path": "A.txt" })).await.error.unwrap().contains("is a file"));
         assert_eq!(run(&e, "list_directory", json!({ "path": "src" })).await.output, "src/\n  (empty)");
+    }
+
+    #[tokio::test]
+    async fn the_sandbox_setting_never_runs_a_command_unconfined() {
+        let (e, _) = executor("sandbox");
+        e.set_settings(json!({ "sandbox": "workspace-write" }));
+        let reason = sandbox::unavailable_reason(SandboxMode::WorkspaceWrite);
+        for background in [false, true] {
+            // With bubblewrap the command runs confined; without it, it is refused.
+            if let Some(reason) = &reason {
+                let result = run(&e, "run_terminal", json!({ "command": "echo hi", "run_in_background": background })).await;
+                assert!(!result.success);
+                assert_eq!(result.error.as_ref(), Some(reason));
+            }
+        }
+        e.set_settings(json!({ "sandbox": "off" }));
+        assert!(run(&e, "run_terminal", json!({ "command": "echo hi" })).await.success);
+    }
+
+    #[tokio::test]
+    async fn secrets_are_hidden_from_commands_when_asked() {
+        let (mut e, _) = executor("scrub");
+        e.options.env.push(("ARZENO_TEST_API_KEY".into(), "visible-value".into()));
+        let command = if cfg!(windows) { "echo \"[$env:ARZENO_TEST_API_KEY]\"" } else { "echo \"[$ARZENO_TEST_API_KEY]\"" };
+        assert!(run(&e, "run_terminal", json!({ "command": command })).await.output.contains("[visible-value]"));
+        e.set_settings(json!({ "scrubShellEnvironment": true }));
+        assert!(run(&e, "run_terminal", json!({ "command": command })).await.output.contains("[]"));
     }
 
     #[tokio::test]

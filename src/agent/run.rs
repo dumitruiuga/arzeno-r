@@ -10,7 +10,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-pub use super::context::{build_user_content, message_tokens, LiveContext};
+use super::redact::Redactor;
+pub use super::context::{build_user_content, message_tokens, prepare_images, LiveContext};
 pub use super::exec::{format_todos, Executor, ToolResult};
 pub use super::host::{Approval, ApprovalMeta, Host};
 pub use super::output::{agent_temp_root, compact_tool_output_text, deferred_result_ids, spill_large_output};
@@ -18,7 +19,7 @@ pub use super::overflow::context_overflow;
 use super::prompt::{build_system_prompt, PromptContext};
 use super::shell::{assess_command, cap_output, describe_shell, Decision};
 use super::{approval_scope, describe_call, is_read_only_mode, is_read_only_tool, resolve_subagent_type, subagent_label, subagent_tools, tools_for_mode, validate_tool_call, SubagentType};
-use crate::provider::{complete, estimate_tokens, ChatRequest, Completion, Delta, ProviderError, ToolCall};
+use crate::provider::{effective_base_url, complete, estimate_tokens, ChatRequest, Completion, Delta, ProviderError, ToolCall};
 use crate::settings::{active_provider, cap_tool_round, compaction_enabled, compaction_strategy, compact_tool_output, context_window, explore_max_steps, file_part_lines, keep_recent_messages, max_consecutive_failures, max_empty_nudges, max_goal_rounds, max_identical_calls, max_identical_shell_calls, max_length_recoveries, max_overflow_rounds, max_provider_retries, max_repeat_strikes, max_tool_calls_per_response, output_token_budget, spill_threshold_chars, subagent_max_steps, web_summary_threshold};
 const MAX_REPEATED_RESULT_CHARS: usize = 6000;
 const TOOL_RESULT_CHAR_LIMIT: usize = 100_000;
@@ -72,6 +73,9 @@ pub struct Agent {
     /// The system prompt and tools of the last request, kept when the run ended with its answer and nothing else is
     /// going to run after it: what a next-prompt suggestion starts with.
     settled: Option<(String, Vec<Value>)>,
+    /// Hides secrets from the model. One for the conversation and its sub-agents, so a value keeps its placeholder
+    /// (and the server its prompt cache); built again only when the endpoint or the redaction settings change.
+    redactor: Arc<Mutex<Option<(String, Arc<Redactor>)>>>,
 }
 
 /// Added after the finished conversation to ask for the (at most two) most likely next requests.
@@ -98,8 +102,18 @@ fn parse_suggestions(reply: &str) -> Vec<String> {
     found
 }
 
+/// `complete`, with secrets masked in what is sent and put back in the reply, so the history keeps the real values.
+#[allow(clippy::too_many_arguments)]
+async fn complete_masked(redactor: Option<&Redactor>, client: &reqwest::Client, provider: &crate::settings::ProviderConfig, request: &ChatRequest, stream: bool, idle: Duration, cancel: &CancellationToken, on_delta: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion, ProviderError> {
+    let Some(redactor) = redactor else { return complete(client, provider, request, stream, idle, cancel, on_delta).await };
+    let masked = redactor.mask_request(request);
+    let mut done = complete(client, provider, &masked, stream, idle, cancel, &mut |delta| on_delta(redactor.restore_delta(delta))).await?;
+    redactor.restore_completion(&mut done);
+    Ok(done)
+}
+
 /// One question to the active model, answered in text (no tools): the helper calls such as "Enhance prompt".
-pub async fn ask_model(settings: &Value, system: &str, user: &str, temperature: f64) -> Result<String, String> {
+pub async fn ask_model(settings: &Value, project_root: &std::path::Path, system: &str, user: &str, temperature: f64) -> Result<String, String> {
     let provider = active_provider(settings).ok_or("No model is set up. Open Settings and add a provider.")?;
     let window = context_window(settings);
     let request = ChatRequest {
@@ -109,7 +123,8 @@ pub async fn ask_model(settings: &Value, system: &str, user: &str, temperature: 
         ..Default::default()
     };
     let idle = Duration::from_secs(settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
-    let done = complete(&reqwest::Client::new(), &provider, &request, false, idle, &CancellationToken::new(), &mut |_| {}).await.map_err(|e| e.to_string())?;
+    let redactor = Redactor::for_settings(settings, &effective_base_url(&provider), project_root);
+    let done = complete_masked(redactor.as_ref(), &reqwest::Client::new(), &provider, &request, false, idle, &CancellationToken::new(), &mut |_| {}).await.map_err(|e| e.to_string())?;
     Some(done.content.trim().to_string()).filter(|s| !s.is_empty()).ok_or_else(|| "The model returned an empty answer.".to_string())
 }
 
@@ -119,12 +134,13 @@ pub struct NextPrompt {
     request: ChatRequest,
     stream: bool,
     idle: Duration,
+    redactor: Option<Arc<Redactor>>,
 }
 
 impl NextPrompt {
     /// At most two suggestions; none when cancelled or when the server fails.
     pub async fn ask(self, cancel: &CancellationToken) -> Vec<String> {
-        match complete(&self.client, &self.provider, &self.request, self.stream, self.idle, cancel, &mut |_| {}).await {
+        match complete_masked(self.redactor.as_deref(), &self.client, &self.provider, &self.request, self.stream, self.idle, cancel, &mut |_| {}).await {
             Ok(done) => parse_suggestions(&done.content),
             Err(_) => Vec::new(),
         }
@@ -134,7 +150,7 @@ impl NextPrompt {
 impl Agent {
     pub fn new(root: PathBuf, settings: Value, options: AgentOptions, shells: super::shell::BackgroundShells) -> Self {
         let exec_options = super::exec::ExecOptions { env: options.env.clone(), shell_owner: options.shell_owner.clone(), shells: shells.clone(), web: options.web.clone(), skills: super::exec::SkillsConfig { trusted: options.trusted, home: options.home.clone(), store: options.store.clone() } };
-        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), state_generation: 0, guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default(), settled: None };
+        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), state_generation: 0, guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default(), settled: None, redactor: Arc::default() };
         agent.executor.set_settings(agent.settings.clone());
         agent
     }
@@ -296,13 +312,25 @@ impl Agent {
     /// decides whether old messages are dropped at all. Tool results are never rewritten: rewriting an already-sent
     /// message invalidates the model's prefix cache.
     pub fn compact(&mut self, budget_tokens: u64) -> Option<String> {
+        let drop = compaction_strategy(&self.settings) == "drop";
+        self.compact_with(budget_tokens, drop)
+    }
+
+    /// The Compress context button: the user asked, so the oldest steps are dropped whatever the strategy.
+    pub fn compact_on_request(&mut self, budget_tokens: u64) -> Option<String> {
+        let done = self.compact_with(budget_tokens, true);
+        self.publish_history();
+        done
+    }
+
+    fn compact_with(&mut self, budget_tokens: u64, drop: bool) -> Option<String> {
         let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
         if total(&self.history) <= budget_tokens {
             return None;
         }
         let keep = keep_recent_messages(&self.settings);
         let mut dropped = 0;
-        if compaction_strategy(&self.settings) == "drop" {
+        if drop {
             while total(&self.history) > budget_tokens && self.history.len() > keep + 1 {
                 let removed = self.history.remove(1);
                 dropped += 1;
@@ -322,7 +350,7 @@ impl Agent {
         if dropped > 0 {
             self.history.insert(1, json!({ "role": "user", "content": "<system-reminder>Earlier steps of this conversation were removed to save context. Continue from the messages below.</system-reminder>" }));
         }
-        Some(format!("Context compacted: {dropped} older messages dropped."))
+        (dropped > 0).then(|| format!("Context compacted: {dropped} older messages dropped."))
     }
 
     pub async fn run(&mut self, prompt: &str, mode: &str, attachments: &[Value], specialist: &str, host: &dyn Host, cancel: &CancellationToken) {
@@ -350,6 +378,7 @@ impl Agent {
         let mut messages = vec![json!({ "role": "system", "content": system })];
         messages.extend(self.history.iter().cloned());
         messages.push(json!({ "role": "user", "content": NEXT_PROMPT_INSTRUCTION }));
+        prepare_images(&mut messages, crate::settings::model_accepts_images(&self.settings));
         let window = self.learned_window.map(|l| l.min(context_window(&self.settings))).unwrap_or_else(|| context_window(&self.settings));
         let request = ChatRequest {
             messages,
@@ -360,7 +389,20 @@ impl Agent {
         };
         let stream = self.settings["streamResponses"] != json!(false);
         let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
-        Some(NextPrompt { client: self.client.clone(), provider, request, stream, idle })
+        let redactor = self.redactor(&provider);
+        Some(NextPrompt { client: self.client.clone(), provider, request, stream, idle, redactor })
+    }
+
+    fn redactor(&self, provider: &crate::settings::ProviderConfig) -> Option<Arc<Redactor>> {
+        let base_url = effective_base_url(provider);
+        let key = format!("{base_url}|{}", self.settings["redaction"]);
+        let mut held = self.redactor.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, redactor)) = held.as_ref().filter(|(known, _)| *known == key) {
+            return Some(redactor.clone());
+        }
+        let redactor = Arc::new(Redactor::for_settings(&self.settings, &base_url, self.executor.root())?);
+        *held = Some((key, redactor.clone()));
+        Some(redactor)
     }
 
     fn publish_history(&self) {
@@ -470,6 +512,7 @@ impl Agent {
 
             let mut messages = vec![json!({ "role": "system", "content": system })];
             messages.extend(self.history.iter().cloned());
+            prepare_images(&mut messages, crate::settings::model_accepts_images(&self.settings));
             let request = ChatRequest {
                 messages,
                 tools: if drop_tools { Vec::new() } else { tools.clone() },
@@ -620,8 +663,8 @@ impl Agent {
             let cut_off = completion.stop_reason == "length";
             let mut calls = completion.tool_calls;
             let tool_limit = max_tool_calls_per_response(&self.settings) as usize;
-            let skipped = calls.len().saturating_sub(tool_limit);
-            calls.truncate(tool_limit);
+            // Every call of the reply needs a result, also the ones past the limit: servers refuse the history otherwise.
+            let skipped = calls.split_off(tool_limit.min(calls.len()));
             let mut mode_switch: Option<String> = None;
             let mut round_images: Vec<(String, String)> = Vec::new();
             let mut pending: std::collections::VecDeque<ToolCall> = calls.into();
@@ -690,6 +733,9 @@ impl Agent {
                     }
                 }
             }
+            for call in &skipped {
+                self.history.push(json!({ "role": "tool", "tool_call_id": call.id, "content": format!("Error: Not executed: at most {tool_limit} tool calls per response. Call only what you need next.") }));
+            }
             if self.options.subagent.is_none() {
                 self.publish_history();
                 host.context();
@@ -701,9 +747,6 @@ impl Agent {
                     parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
                 }
                 self.history.push(json!({ "role": "user", "content": parts }));
-            }
-            if skipped > 0 {
-                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{skipped} more tool calls in your last reply were not run (the limit is {tool_limit} per reply). Call only what you need next.</system-reminder>") }));
             }
             if let Some(next) = mode_switch {
                 mode = next;
@@ -757,6 +800,7 @@ impl Agent {
         };
         let stream = self.settings["streamResponses"] != json!(false);
         let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
+        let redactor = self.redactor(&provider);
         let mut attempt = 0;
         loop {
             let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -775,7 +819,11 @@ impl Agent {
                 }
                 Delta::ToolProgress { name, target, tokens } => host.tool_progress(Some(json!({ "name": name, "target": target, "tokens": tokens }))),
             };
-            match complete(&self.client, &provider, request, stream, idle, cancel, &mut on_delta).await {
+            let result = complete_masked(redactor.as_deref(), &self.client, &provider, request, stream, idle, cancel, &mut on_delta).await;
+            if let Some(notice) = redactor.as_ref().and_then(|r| r.take_notice()) {
+                host.thinking(&notice, false);
+            }
+            match result {
                 Ok(done) => return Ok(done),
                 Err(error) if error.retryable() && context_overflow(&error).is_none() && attempt < max_provider_retries(&self.settings) => {
                     attempt += 1;
@@ -837,7 +885,8 @@ impl Agent {
         if let Some((count, last, generation)) = self.call_counts.get(&signature) {
             // A shell command is only a repeat when nothing that could change it ran since the last one.
             let stale = shell && *generation != self.state_generation;
-            if *count >= limit - 1 && !stale {
+            // shell_output and the browser answer differently over time although the call is the same.
+            if *count >= limit - 1 && !stale && !matches!(call.name.as_str(), "shell_output" | "browser") {
                 let shown: String = if last.chars().count() > MAX_REPEATED_RESULT_CHARS { format!("{}\n...[truncated]", last.chars().take(MAX_REPEATED_RESULT_CHARS).collect::<String>()) } else { last.clone() };
                 let message = format!("This exact {} call was already made {count} times in this request with the same result, shown again below. Do not call it again: use this result and move on to the next step (read a specific file, search for something else, or answer the user).\n\n{shown}", call.name);
                 host.tool_log(&call.name, &format!("Repeated call: returned the earlier result again ({count}x)."), file_path.as_deref());
@@ -929,7 +978,7 @@ impl Agent {
             ..Default::default()
         };
         let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
-        let done = complete(&self.client, &provider, &request, false, idle, cancel, &mut |_| {}).await.ok()?;
+        let done = complete_masked(self.redactor(&provider).as_deref(), &self.client, &provider, &request, false, idle, cancel, &mut |_| {}).await.ok()?;
         Some(done.content.trim().to_string()).filter(|s| !s.is_empty())
     }
 
@@ -940,13 +989,16 @@ impl Agent {
         let shell = call.name == "run_terminal";
         let signature = Self::call_signature(call);
         let text = if result.success { result.output.clone() } else { format!("Error: {}", result.error.clone().unwrap_or_else(|| "Tool failed.".into())) };
-        let entry = self.call_counts.entry(signature.clone()).or_insert((0, String::new(), self.state_generation));
-        if entry.1 == text { entry.0 += 1 } else { *entry = (1, text.clone(), self.state_generation) }
-        // Something other than a read or a command may have changed what the earlier results showed:
-        // the next identical shell command is a new call, not a repeat.
-        if !is_read_only_tool(&call.name) && !shell {
+        let record = self.call_counts.get(&signature);
+        // A sub-agent's report is worded differently every time, so the same task counts as a repeat by itself.
+        let same = record.is_some_and(|r| r.1 == text || call.name == "task");
+        // A shell command that printed what it did last time, with nothing changed since, changed nothing itself.
+        let unchanged = STATE_PRESERVING_TOOLS.contains(&call.name.as_str()) || (shell && same && record.is_some_and(|r| r.2 == self.state_generation));
+        let count = if same && (!shell || unchanged) { record.map_or(1, |r| r.0 + 1) } else { 1 };
+        if !unchanged {
             self.state_generation += 1;
         }
+        self.call_counts.insert(signature, (count, text.clone(), self.state_generation));
 
         let display = match call.name.as_str() {
             "todo_write" if result.success => format_todos(&self.executor.todos()),
@@ -1009,6 +1061,7 @@ impl Agent {
         settings["streamResponses"] = json!(false);
         let options = AgentOptions { subagent: Some(kind), ..self.options.clone() };
         let mut child = Agent::new(self.executor.root().to_path_buf(), settings, options, self.shells.clone());
+        child.redactor = self.redactor.clone();
         if kind == SubagentType::GeneralPurpose {
             child.set_mcp(self.mcp.clone());
         }
@@ -1574,6 +1627,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn every_call_of_a_reply_gets_a_result_also_past_the_limit() {
+        let calls: Vec<(String, Value)> = (0..18).map(|i| (format!("c{i}"), json!({ "file_path": format!("m{i}.txt") }))).collect();
+        let reply = tool_reply(calls.iter().map(|(id, args)| (id.as_str(), "read_file", args.clone())).collect());
+        let (base, seen) = fake_server(vec![reply, text_reply("done")]).await;
+        let (mut agent, _) = agent_for(&base, "many-calls");
+        run(&mut agent, &Recorder::default(), "read", "agent").await;
+        let last = seen.lock().unwrap().last().unwrap().clone();
+        let messages = last["messages"].as_array().unwrap();
+        let results: Vec<&str> = messages.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap()).collect();
+        assert_eq!(results.len(), 18);
+        assert_eq!(results.iter().filter(|r| r.contains("Not executed")).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn secrets_are_masked_in_what_is_sent_and_kept_in_the_history() {
+        let secret = "sk-proj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z";
+        let (base, seen) = fake_server(vec![text_reply("noted")]).await;
+        let (mut agent, _) = agent_for(&base, "masking");
+        let mut settings = agent.settings.clone();
+        settings["redaction"]["externalOnly"] = json!(false);
+        agent.update_settings(settings);
+        run(&mut agent, &Recorder::default(), &format!("the key is {secret}"), "agent").await;
+        assert!(!seen.lock().unwrap()[0]["messages"].to_string().contains(secret), "the server never sees it");
+        assert!(agent.history()[0]["content"].as_str().unwrap().contains(secret));
+    }
+
+    #[tokio::test]
     async fn too_many_failures_end_the_run_with_a_final_answer() {
         let bad = || tool_reply(vec![("c", "read_file", json!({ "file_path": "missing.txt" }))]);
         let mut script: Vec<(u16, String)> = Vec::new();
@@ -1703,8 +1783,7 @@ pub(crate) mod tests {
         let mut agent = build(default_settings());
         fill(&mut agent);
         let before = agent.history.len();
-        let note = agent.compact(4500).unwrap();
-        assert!(note.contains("0 older messages dropped"), "{note}");
+        assert!(agent.compact(4500).is_none(), "nothing was compacted, so nothing is reported");
         assert_eq!(agent.history.len(), before, "the whole history stays");
 
         // The drop strategy also removes older messages.
@@ -1721,7 +1800,7 @@ pub(crate) mod tests {
         settings["keepRecentMessages"] = json!(4);
         let mut agent = build(settings);
         fill(&mut agent);
-        agent.compact(4500).unwrap();
+        agent.compact_on_request(4500).unwrap();
         let tools = agent.history.iter().filter(|m| m["role"] == "tool").count();
         assert!(tools >= 4, "at least keepRecentMessages results stay whole");
 
@@ -1810,10 +1889,16 @@ pub(crate) mod tests {
 
     #[test]
     fn attachments_reach_the_model_as_text_or_paths() {
-        let content = build_user_content("look", &[json!({ "kind": "pasted-text", "path": "paste.txt", "content": "hello" }), json!({ "kind": "file", "path": "src/a.rs" }), json!({ "kind": "folder", "path": "docs" }), json!({ "kind": "element", "path": "button", "content": "<b>x</b>" })]);
+        let value = build_user_content("look", &[json!({ "kind": "pasted-text", "path": "paste.txt", "content": "hello" }), json!({ "kind": "file", "path": "src/a.rs" }), json!({ "kind": "folder", "path": "docs" }), json!({ "kind": "element", "path": "button", "content": "<b>x</b>" })]);
+        let content = value.as_str().unwrap();
         assert!(content.starts_with("look\n\n<attachment kind=\"pasted-text\" name=\"paste.txt\">\nhello\n</attachment>"));
         assert!(content.contains("Attached file: src/a.rs (read it with read_file)") && content.contains("Attached folder: docs") && content.contains("kind=\"element\""));
         assert_eq!(build_user_content("plain", &[]), "plain");
+        let image = build_user_content("see", &[json!({ "kind": "image", "path": "a.png", "content": "data:image/png;base64,AAAA" })]);
+        assert_eq!(image[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        let mut sent = vec![json!({ "role": "user", "content": image })];
+        prepare_images(&mut sent, false);
+        assert!(sent[0]["content"].as_str().unwrap().contains("does not accept images"));
     }
 
     #[tokio::test]

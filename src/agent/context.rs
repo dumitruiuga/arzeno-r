@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::provider::estimate_tokens;
 
@@ -63,23 +63,70 @@ impl LiveContext {
     }
 }
 
+/// What one image costs, roughly: its base64 text says nothing about that.
+const IMAGE_TOKENS: u64 = 1000;
+/// Screenshots and attached images kept in a request: older ones rarely matter once the page changed.
+const MAX_IMAGES_IN_CONTEXT: usize = 3;
+
 pub fn message_tokens(message: &Value) -> u64 {
-    estimate_tokens(&message.to_string())
+    match message["content"].as_array() {
+        Some(parts) if parts.iter().any(|p| p["type"] == "image_url") => {
+            let mut text = message.clone();
+            text["content"] = Value::Array(parts.iter().filter(|p| p["type"] != "image_url").cloned().collect());
+            estimate_tokens(&text.to_string()) + IMAGE_TOKENS * parts.iter().filter(|p| p["type"] == "image_url").count() as u64
+        }
+        _ => estimate_tokens(&message.to_string()),
+    }
+}
+
+/// The images as they are sent: a model without image input gets a note instead of each one (servers reject the whole
+/// request otherwise), and a model with it gets only the most recent ones.
+pub fn prepare_images(messages: &mut [Value], vision: bool) {
+    let mut kept = 0;
+    for message in messages.iter_mut().rev() {
+        let Some(parts) = message["content"].as_array_mut() else { continue };
+        if !parts.iter().any(|p| p["type"] == "image_url") {
+            continue;
+        }
+        for part in parts.iter_mut().rev().filter(|p| p["type"] == "image_url") {
+            if !vision {
+                *part = json!({ "type": "text", "text": "[An image was attached here, but the current model does not accept images. Ask the user to describe it if it matters.]" });
+            } else if kept >= MAX_IMAGES_IN_CONTEXT {
+                *part = json!({ "type": "text", "text": "[An earlier image was removed to save context.]" });
+            } else {
+                kept += 1;
+            }
+        }
+        if !parts.iter().any(|p| p["type"] == "image_url") {
+            let text = parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
+            message["content"] = Value::String(text);
+        }
+    }
 }
 
 /// The text the user typed with what they attached: pasted text and picked page elements travel as content, files and
 /// folders as paths the agent reads itself.
-pub fn build_user_content(prompt: &str, attachments: &[Value]) -> String {
+pub fn build_user_content(prompt: &str, attachments: &[Value]) -> Value {
     let mut out = prompt.to_string();
+    let mut images: Vec<Value> = Vec::new();
     for attachment in attachments {
         let path = attachment["path"].as_str().unwrap_or("");
         match (attachment["kind"].as_str().unwrap_or("file"), attachment["content"].as_str().filter(|c| !c.is_empty())) {
             ("pasted-text" | "element", Some(content)) => out.push_str(&format!("\n\n<attachment kind=\"{}\" name=\"{path}\">\n{content}\n</attachment>", attachment["kind"].as_str().unwrap_or("text"))),
+            ("image", Some(url)) if url.starts_with("data:image/") => {
+                out.push_str(&format!("\n\nAttached image: {path}"));
+                images.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+            }
             ("folder", _) => out.push_str(&format!("\n\nAttached folder: {path} (list it with list_directory)")),
             (_, Some(content)) => out.push_str(&format!("\n\n<attachment kind=\"file\" name=\"{path}\">\n{content}\n</attachment>")),
             (_, None) if !path.is_empty() => out.push_str(&format!("\n\nAttached file: {path} (read it with read_file)")),
             _ => {}
         }
     }
-    out
+    if images.is_empty() {
+        return Value::String(out);
+    }
+    let mut parts = vec![json!({ "type": "text", "text": out })];
+    parts.extend(images);
+    Value::Array(parts)
 }

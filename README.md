@@ -180,9 +180,10 @@ The whole test suite passes on Linux too (Debian, with Chromium and Node): `dock
 **Also done**
 - **The pages' own tools:** the live browser view (the agent's cursor, clicks and typing are animated in it), picking an element in it, opening it from the chat, a shell tab (`ARZENO_DISABLE_SHELL=1` turns it off), the context circle and viewer (what the model really receives, refreshed while it works), the goal and marathon mode, "Enhance prompt", attaching files from the device or the project (images, text, PDF, Word, Excel, PowerPoint, OpenDocument), and search, delete and open of conversations from the projects page.
 - **Too-long requests:** when the model server refuses a request as longer than its context window, the conversation is compacted, then the biggest messages are cut, and the request is sent again (up to four rounds, each tighter).
+- **Safety and suggestions:** secrets are masked before a request leaves for the model (Settings), agent commands can be confined with `bubblewrap` (Linux; the Docker image does not install it) and have secrets removed from their environment, and the next requests are suggested after a run.
 
 **Not yet**
-- A file watcher (the file tree refreshes when you ask), telling the agent which file is open in the editor, next-prompt suggestions, hiding secrets from the model, per-model cost tracking, the update badge, reading or writing outside the project with approval, the `bubblewrap` shell sandbox, and a desktop app shell.
+- A file watcher (the file tree refreshes when you ask), telling the agent which file is open in the editor, per-model cost tracking, the update badge, reading or writing outside the project with approval, and a desktop app shell.
 - The extension does not yet open files or diffs in the editor.
 
 ## License

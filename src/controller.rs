@@ -71,7 +71,7 @@ struct St {
     session_allows: HashSet<String>,
     draft: (String, Value),
     /// Cards the agent waits on, shown again to a page that opens later.
-    pending_prompts: Vec<(String, Value)>,
+    pending_prompts: Vec<(String, Value, String)>,
 }
 
 struct Run {
@@ -96,6 +96,8 @@ struct Inner {
     /// Stops the element pick in progress (the chat's Cancel button).
     pick_cancel: Mutex<Option<CancellationToken>>,
     runs: Mutex<HashMap<String, Run>>,
+    /// Set once the project's history was deleted or the project trashed: whoever still holds this writes nothing.
+    retired: std::sync::atomic::AtomicBool,
     /// Stops the next-prompt suggestion still being written for a conversation: it holds the agent of that conversation.
     suggestions: Mutex<HashMap<String, CancellationToken>>,
     guidance: Mutex<HashMap<String, Arc<Mutex<Vec<String>>>>>,
@@ -243,7 +245,7 @@ impl Controller {
         let mode = ctx.state.get::<String>("arzeno.selectedMode").unwrap_or_else(|| "agent".into());
         let (events, _) = broadcast::channel(1024);
         let st = St { auto_approve: settings["autoApproveTools"] == json!(true), settings, conversations, active, mode, status: "idle".into(), skip_all: false, session_allows: HashSet::new(), draft: (String::new(), json!([])), pending_prompts: Vec::new() };
-        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), lives: Mutex::new(HashMap::new()), last_stream_context: Mutex::new(std::time::Instant::now()), pick_cancel: Mutex::new(None), runs: Mutex::new(HashMap::new()), suggestions: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
+        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), lives: Mutex::new(HashMap::new()), last_stream_context: Mutex::new(std::time::Instant::now()), pick_cancel: Mutex::new(None), runs: Mutex::new(HashMap::new()), retired: Default::default(), suggestions: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -293,6 +295,7 @@ impl Controller {
 
     /// Stops a run when a project goes to the trash or the server shuts down.
     pub fn stop_all(&self) {
+        self.inner.retired.store(true, std::sync::atomic::Ordering::SeqCst);
         let inner = self.inner.clone();
         tokio::spawn(async move {
             if let Some(bridge) = inner.mcp.lock().await.1.take() {
@@ -303,7 +306,10 @@ impl Controller {
         for token in runs.into_iter().chain(self.inner.suggestions.lock().unwrap().values().cloned()) {
             token.cancel();
         }
-        self.inner.ctx.shells.kill_owned(&self.inner.workspace_id);
+        let conversations: Vec<String> = self.inner.st.lock().unwrap().conversations.iter().map(|c| text(c, "id")).collect();
+        for conversation in conversations {
+            self.inner.ctx.shells.kill_owned(&self.inner.shell_owner(&conversation));
+        }
     }
 
     /// One message from a page.
@@ -369,7 +375,7 @@ impl Controller {
                 let ids: Vec<String> = {
                     let mut st = inner.st.lock().unwrap();
                     st.skip_all = true;
-                    st.pending_prompts.iter().filter(|(_, m)| m["type"] == "approval-request").map(|(id, _)| id.clone()).collect()
+                    st.pending_prompts.iter().filter(|(_, m, _)| m["type"] == "approval-request").map(|(id, _, _)| id.clone()).collect()
                 };
                 for id in ids {
                     inner.answer(&id, Answer::Approval(Approval { approved: false, feedback: None }));
@@ -483,7 +489,13 @@ impl Controller {
                     (false, Some(live)) if !live.lock().unwrap_or_else(|e| e.into_inner()).system.is_empty() => live.lock().unwrap_or_else(|e| e.into_inner()).snapshot(),
                     _ => "Nothing has been sent to the model in this conversation yet: the context shows after the first request.".to_string(),
                 };
-                let mut reply = json!({ "type": "context-snapshot", "content": content, "redacting": false });
+                let settings = inner.st.lock().unwrap().settings.clone();
+                let redactor = active_provider(&settings).and_then(|p| crate::agent::redact::Redactor::for_settings(&settings, &crate::provider::effective_base_url(&p), &inner.root));
+                let content = match &redactor {
+                    Some(redactor) if message["masked"] == json!(true) => redactor.mask_text(&content),
+                    _ => content,
+                };
+                let mut reply = json!({ "type": "context-snapshot", "content": content, "redacting": redactor.is_some() });
                 if let Some(agent) = message["agent"].as_str() {
                     reply["agent"] = json!(agent);
                 }
@@ -545,6 +557,9 @@ impl Inner {
     }
 
     fn persist(&self) {
+        if self.retired.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let (list, active) = {
             let st = self.st.lock().unwrap();
             let start = st.conversations.len().saturating_sub(CONVERSATIONS_KEPT);
@@ -679,7 +694,7 @@ impl Inner {
     /// "Enhance prompt": the active model rewrites what the user typed to be clearer for a coding agent.
     async fn enhance_prompt(&self, prompt: &str) -> Result<String, String> {
         let settings = self.st.lock().unwrap().settings.clone();
-        crate::agent::run::ask_model(&settings, "Rewrite the user prompt to be clearer, more specific, and easier for a coding agent to execute. Preserve the original intent, constraints, language, and requested output. Add useful acceptance criteria only when implied by the request. Return only the rewritten prompt, with no preamble, explanation, quotes, or markdown fences.", prompt, 0.3).await
+        crate::agent::run::ask_model(&settings, &self.root, "Rewrite the user prompt to be clearer, more specific, and easier for a coding agent to execute. Preserve the original intent, constraints, language, and requested output. Add useful acceptance criteria only when implied by the request. Return only the rewritten prompt, with no preamble, explanation, quotes, or markdown fences.", prompt, 0.3).await
     }
 
     /// The agent's browser (one window for the whole server).
@@ -735,7 +750,7 @@ impl Inner {
         send(self.projects_message());
         let (mode, settings, draft, pending) = {
             let st = self.st.lock().unwrap();
-            (st.mode.clone(), st.settings.clone(), st.draft.clone(), st.pending_prompts.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>())
+            (st.mode.clone(), st.settings.clone(), st.draft.clone(), st.pending_prompts.iter().map(|(_, m, _)| m.clone()).collect::<Vec<_>>())
         };
         send(json!({ "type": "selected-mode", "mode": mode }));
         send(json!({ "type": "settings", "settings": settings }));
@@ -798,6 +813,7 @@ impl Inner {
             }
         }
         self.cancel_suggestion(id);
+        self.ctx.shells.kill_owned(&self.shell_owner(id));
         self.agents.lock().unwrap().remove(id);
         self.persist();
         for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
@@ -856,7 +872,7 @@ impl Inner {
         let config = &self.ctx.config;
         let options = AgentOptions {
             env: agent_environment(&config.agent_home, &config.agent_temp),
-            shell_owner: self.workspace_id.clone(),
+            shell_owner: self.shell_owner(conversation),
             host_name: "the Arzeno web app".into(),
             reserved_ports: vec![config.port],
             trusted: (self.ctx.trusted)(&self.name),
@@ -943,6 +959,11 @@ impl Inner {
         });
     }
 
+    /// Who the background commands of a conversation belong to: Stop ends those and leaves the others running.
+    fn shell_owner(&self, conversation: &str) -> String {
+        format!("{}/{conversation}", self.workspace_id)
+    }
+
     fn cancel_suggestion(&self, conversation: &str) {
         if let Some(token) = self.suggestions.lock().unwrap().remove(conversation) {
             token.cancel();
@@ -953,8 +974,8 @@ impl Inner {
         self.persist();
         let cleared: Vec<String> = {
             let mut st = self.st.lock().unwrap();
-            let ids: Vec<String> = st.pending_prompts.iter().map(|(id, _)| id.clone()).collect();
-            st.pending_prompts.clear();
+            let ids: Vec<String> = st.pending_prompts.iter().filter(|(_, _, owner)| owner == conversation).map(|(id, _, _)| id.clone()).collect();
+            st.pending_prompts.retain(|(_, _, owner)| owner != conversation);
             if st.active == conversation {
                 st.status = "idle".into();
             }
@@ -979,8 +1000,13 @@ impl Inner {
             run.cancel.cancel();
         }
         // Whoever the agent waits for will not answer now.
-        let waiting: Vec<(String, Value)> = std::mem::take(&mut self.st.lock().unwrap().pending_prompts);
-        for (id, card) in waiting {
+        let waiting: Vec<(String, Value, String)> = {
+            let mut st = self.st.lock().unwrap();
+            let (mine, others) = std::mem::take(&mut st.pending_prompts).into_iter().partition(|(_, _, owner)| *owner == active);
+            st.pending_prompts = others;
+            mine
+        };
+        for (id, card, _) in waiting {
             let answer = match card["type"].as_str() {
                 Some("question-request") => Answer::Question(None),
                 Some("plan-request") => Answer::Plan(false, None),
@@ -990,13 +1016,13 @@ impl Inner {
                 let _ = tx.send(answer);
             }
         }
-        self.ctx.shells.kill_owned(&self.workspace_id);
+        self.ctx.shells.kill_owned(&self.shell_owner(&active));
         self.emit(json!({ "type": "prompts-cancelled" }));
         self.emit(json!({ "type": "background-tasks", "shells": self.ctx.shells.list() }));
     }
 
     fn answer(&self, id: &str, answer: Answer) {
-        self.st.lock().unwrap().pending_prompts.retain(|(p, _)| p != id);
+        self.st.lock().unwrap().pending_prompts.retain(|(p, _, _)| p != id);
         if let Some(tx) = self.prompts.lock().unwrap().remove(id) {
             let _ = tx.send(answer);
         }
@@ -1014,7 +1040,7 @@ impl Inner {
             let st = self.st.lock().unwrap();
             (context_window(&st.settings) / 4).max(2000)
         };
-        let done = agent.lock().await.compact(budget);
+        let done = agent.lock().await.compact_on_request(budget);
         if let Some(note) = &done {
             self.emit(json!({ "type": "agent-message", "role": "thinking", "content": note }));
         }
@@ -1431,12 +1457,12 @@ impl Inner {
     /// Rules the user set in Settings: `{ tool, matcher?, decision }`; a `deny` wins over everything.
     fn rule_for(&self, tool: &str, parameters: &Value) -> Option<String> {
         let settings = self.st.lock().unwrap().settings.clone();
-        let subject = [parameters["command"].as_str(), parameters["file_path"].as_str(), parameters["path"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let subject = ["command", "file_path", "filePath", "filename", "path", "url", "cwd"].iter().find_map(|key| parameters[*key].as_str()).unwrap_or("");
         let mut found: Option<String> = None;
         for rule in settings["permissionRules"].as_array().into_iter().flatten() {
-            let tool_ok = rule["tool"].as_str().map(|t| t == "*" || t == tool).unwrap_or(false);
-            let matcher_ok = match rule["matcher"].as_str().filter(|m| !m.is_empty()) {
-                Some(m) => regex::Regex::new(m).map(|r| r.is_match(&subject)).unwrap_or_else(|_| subject.contains(m)),
+            let tool_ok = rule["tool"].as_str().map(|t| t == "*" || t.eq_ignore_ascii_case(tool)).unwrap_or(false);
+            let matcher_ok = match rule["matcher"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+                Some(m) => matches_rule(m, subject),
                 None => true,
             };
             if !(tool_ok && matcher_ok) {
@@ -1454,15 +1480,16 @@ impl Inner {
     async fn decide_approval(&self, conversation: &str, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval {
         let yes = Approval { approved: true, feedback: None };
         let no = Approval::default();
-        if self.active_id() != conversation && !self.runs.lock().unwrap().contains_key(conversation) {
-            return no;
-        }
         let rule = self.rule_for(tool, parameters);
         if rule.as_deref() == Some("deny") {
             return no;
         }
         if meta.read_only {
             return yes;
+        }
+        // Nothing is changed, or asked about, for a conversation that is not in view.
+        if self.active_id() != conversation {
+            return no;
         }
         // Deleting files always asks, even with auto-approve on.
         let always_ask = tool == "delete_file" || tool == "install_skill";
@@ -1491,20 +1518,32 @@ impl Inner {
             "scopeKey": meta.scope.as_ref().map(|s| s.0.clone()), "scopeLabel": meta.scope.as_ref().map(|s| s.1.clone()),
             "description": if meta.description.is_empty() { "No parameters".to_string() } else { meta.description.clone() }
         });
-        match self.ask(&id, card).await {
+        match self.ask(conversation, &id, card).await {
             Answer::Approval(approval) => approval,
             _ => no,
         }
     }
 
     /// Shows a card and waits for the page's answer.
-    async fn ask(&self, id: &str, card: Value) -> Answer {
+    async fn ask(&self, conversation: &str, id: &str, card: Value) -> Answer {
         let (tx, rx) = oneshot::channel();
         self.prompts.lock().unwrap().insert(id.to_string(), tx);
-        self.st.lock().unwrap().pending_prompts.push((id.to_string(), card.clone()));
+        self.st.lock().unwrap().pending_prompts.push((id.to_string(), card.clone(), conversation.to_string()));
         self.emit(card);
         rx.await.unwrap_or(Answer::Approval(Approval::default()))
     }
+}
+
+/// A matcher is a glob over the whole subject (`npm test*`, `src/**`), or a regular expression written `/.../`.
+fn matches_rule(pattern: &str, subject: &str) -> bool {
+    if subject.is_empty() {
+        return false;
+    }
+    let expression = match pattern.strip_prefix('/').and_then(|p| p.strip_suffix('/')) {
+        Some(inner) => inner.to_string(),
+        None => format!("(?i)^{}$", pattern.split('*').map(regex::escape).collect::<Vec<_>>().join(".*")),
+    };
+    regex::Regex::new(&expression).is_ok_and(|r| r.is_match(subject))
 }
 
 /// The agent's window to the page while one request runs.
@@ -1659,7 +1698,7 @@ impl Host for RunHost {
         }
         let id = new_id("question");
         let card = json!({ "type": "question-request", "id": id, "question": question, "options": options, "multiSelect": multi_select });
-        match self.inner.ask(&id, card).await {
+        match self.inner.ask(&self.conversation, &id, card).await {
             Answer::Question(answer) => answer,
             _ => None,
         }
@@ -1670,7 +1709,7 @@ impl Host for RunHost {
             return (false, None);
         }
         let id = new_id("plan");
-        match self.inner.ask(&id, json!({ "type": "plan-request", "id": id, "plan": plan })).await {
+        match self.inner.ask(&self.conversation, &id, json!({ "type": "plan-request", "id": id, "plan": plan })).await {
             Answer::Plan(approved, feedback) => (approved, feedback),
             _ => (false, None),
         }
@@ -1782,6 +1821,17 @@ mod tests {
         let list = got.iter().find(|m| m["type"] == "conversation-list").unwrap();
         assert_eq!(list["conversations"].as_array().unwrap().len(), 1);
         assert_eq!(list["conversations"][0]["title"], "New conversation");
+    }
+
+    #[test]
+    fn a_permission_matcher_is_an_anchored_glob_or_a_slashed_expression() {
+        assert!(super::matches_rule("npm test", "npm test"));
+        assert!(!super::matches_rule("npm test", "x; npm test"));
+        assert!(super::matches_rule("npm test*", "npm test -- a"));
+        assert!(super::matches_rule("src/**", "src/a/b.rs"));
+        assert!(!super::matches_rule("src/**", "lib/src/a.rs"));
+        assert!(super::matches_rule("/rm\\s+-rf/", "sudo rm -rf x"));
+        assert!(!super::matches_rule("*", ""));
     }
 
     #[tokio::test]
@@ -1900,7 +1950,7 @@ mod tests {
         let mut settings = crate::settings::default_settings();
         settings["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "m", "apiKey": "" }]);
         settings["activeProviderId"] = json!("fake");
-        settings["permissionRules"] = json!([{ "tool": "write_file", "matcher": "secret", "decision": "deny" }]);
+        settings["permissionRules"] = json!([{ "tool": "write_file", "matcher": "secret*", "decision": "deny" }]);
         r.controller.handle(json!({ "type": "settings-change", "settings": settings }), &tx).await;
         r.controller.handle(json!({ "type": "auto-approve-change", "enabled": true }), &tx).await;
         r.controller.handle(json!({ "type": "user-message", "content": "go" }), &tx).await;

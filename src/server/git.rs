@@ -73,11 +73,18 @@ impl RunResult {
 pub struct GitService {
     binary: String,
     home: PathBuf,
+    temp: PathBuf,
 }
 
 impl GitService {
     pub fn new(home: PathBuf) -> Self {
-        Self { binary: "git".into(), home }
+        Self { binary: "git".into(), home, temp: std::env::temp_dir() }
+    }
+
+    /// The agent's temp folder, for git and its hooks.
+    pub fn with_temp(mut self, temp: PathBuf) -> Self {
+        self.temp = temp;
+        self
     }
 
     pub async fn run(&self, cwd: &Path, args: &[&str], timeout: Duration) -> Result<RunResult, GitError> {
@@ -85,7 +92,9 @@ impl GitService {
         command
             .args(args)
             .current_dir(cwd)
-            .env("HOME", &self.home)
+            // Repository hooks run here: none of the server's own settings or secrets reach them.
+            .env_clear()
+            .envs(crate::config::agent_environment(&self.home, &self.temp))
             .env("USERPROFILE", &self.home)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "echo")

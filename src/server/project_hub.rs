@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use anyhow::Result;
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 use crate::controller::{AppContext, Controller};
 
@@ -32,12 +33,36 @@ impl ProjectError {
     }
 }
 
+/// What the hub tells an open page.
+pub enum PageSignal {
+    /// A message on the page's "srv" channel.
+    Send(Value),
+    /// The session ended: close the socket with this reason.
+    Close(&'static str),
+}
+
+struct Page {
+    project: String,
+    session: String,
+    signals: mpsc::UnboundedSender<PageSignal>,
+}
+
+#[derive(Default)]
+struct Pages {
+    next: u64,
+    open: std::collections::HashMap<u64, Page>,
+}
+
 /// The projects hub: one chat controller per project, created when first opened.
 #[derive(Clone)]
 pub struct ProjectHub {
     root: PathBuf,
     controllers: Arc<StdMutex<std::collections::HashMap<String, Controller>>>,
     context: Arc<OnceLock<Arc<AppContext>>>,
+    /// The pages with an open socket.
+    pages: Arc<StdMutex<Pages>>,
+    /// How many times each project's controller was removed: a page keeps only the one it opened with.
+    generations: Arc<StdMutex<std::collections::HashMap<String, u64>>>,
     state: crate::storage::StateStore,
     /// A single folder served as the only project (the folder an editor has open), under this name.
     fixed: Option<(String, PathBuf)>,
@@ -54,7 +79,7 @@ pub fn project_name_from_folder(folder: &Path) -> String {
 impl ProjectHub {
     pub fn new(root: PathBuf) -> Self {
         std::fs::create_dir_all(&root).ok();
-        Self { root, controllers: Arc::new(StdMutex::new(std::collections::HashMap::new())), context: Arc::new(OnceLock::new()), state: crate::storage::StateStore::in_memory(), fixed: None }
+        Self { root, controllers: Arc::new(StdMutex::new(std::collections::HashMap::new())), context: Arc::new(OnceLock::new()), pages: Arc::default(), generations: Arc::default(), state: crate::storage::StateStore::in_memory(), fixed: None }
     }
 
     /// The same hub with its state (hidden and untrusted projects) kept in `state.json`.
@@ -72,6 +97,49 @@ impl ProjectHub {
     pub fn with_fixed_project(mut self, folder: PathBuf) -> Self {
         self.fixed = Some((project_name_from_folder(&folder), folder));
         self
+    }
+
+    // ===== Open pages =====
+
+    /// Registers the socket of a page; `detach` it when the socket ends.
+    pub fn attach(&self, project: &str, session: &str) -> (u64, mpsc::UnboundedReceiver<PageSignal>) {
+        let (signals, receiver) = mpsc::unbounded_channel();
+        let mut pages = self.pages.lock().unwrap();
+        pages.next += 1;
+        let id = pages.next;
+        pages.open.insert(id, Page { project: project.to_string(), session: session.to_string(), signals });
+        (id, receiver)
+    }
+
+    pub fn detach(&self, id: u64) {
+        self.pages.lock().unwrap().open.remove(&id);
+    }
+
+    /// Closes at once the sockets of the sessions that match (signed out, password changed).
+    pub fn close_pages(&self, matches: impl Fn(&str) -> bool, reason: &'static str) {
+        for page in self.pages.lock().unwrap().open.values().filter(|p| matches(&p.session)) {
+            let _ = page.signals.send(PageSignal::Close(reason));
+        }
+    }
+
+    fn tell_project_pages(&self, project: &str, message: Value) {
+        for page in self.pages.lock().unwrap().open.values().filter(|p| p.project == project) {
+            let _ = page.signals.send(PageSignal::Send(message.clone()));
+        }
+    }
+
+    /// Changes when the project's controller is removed: what was opened before must not be used again.
+    pub fn generation(&self, name: &str) -> u64 {
+        self.generations.lock().unwrap().get(name).copied().unwrap_or(0)
+    }
+
+    /// Removes a project's controller and stops everything it runs.
+    fn drop_controller(&self, name: &str) {
+        *self.generations.lock().unwrap().entry(name.to_string()).or_default() += 1;
+        let removed = self.controllers.lock().unwrap().remove(name);
+        if let Some(controller) = removed {
+            controller.stop_all();
+        }
     }
 
     pub fn is_fixed(&self) -> bool {
@@ -229,10 +297,11 @@ impl ProjectHub {
         let trash = self.root.join(TRASH_FOLDER);
         std::fs::create_dir_all(&trash).map_err(|e| ProjectError::plain(&e.to_string()))?;
         let target = trash.join(format!("{name}-{}", crate::server::auth::now_ms()));
-        if let Some(controller) = self.controllers.lock().unwrap().remove(name) {
-            controller.stop_all();
-        }
-        std::fs::rename(&folder, &target).map_err(|e| ProjectError::plain(&e.to_string()))
+        self.drop_controller(name);
+        std::fs::rename(&folder, &target).map_err(|e| ProjectError::plain(&e.to_string()))?;
+        self.tell_project_pages(name, json!({ "type": "navigate" }));
+        self.refresh_project_lists();
+        Ok(())
     }
 
     /// Every project's conversations that match a query (the projects page's search).
@@ -253,10 +322,14 @@ impl ProjectHub {
             if self.is_working(name) {
                 return Err("An agent is still working in that project. Stop it first, then delete the project.".into());
             }
-            self.controllers.lock().unwrap().remove(name);
+            self.drop_controller(name);
         }
         if let Some(ctx) = self.context.get() {
             crate::controller::delete_stored_conversations(ctx, workspace_id);
+        }
+        // Tabs showing that project start over on an empty history.
+        if let Some(name) = &live {
+            self.tell_project_pages(name, json!({ "type": "navigate", "project": name }));
         }
         self.refresh_project_lists();
         Ok(())
