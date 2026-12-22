@@ -20,6 +20,8 @@ use crate::settings::{active_provider, cap_tool_round, compaction_enabled, compa
 pub const MAX_IDENTICAL_CALLS: u32 = 10;
 pub const MAX_IDENTICAL_SHELL_CALLS: u32 = 4;
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 10;
+/// How many rounds in a row where every tool call was a repeat before the agent is forced to answer.
+pub const MAX_REPEAT_STRIKES: u32 = 2;
 pub const MAX_TOOL_CALLS_PER_RESPONSE: usize = 16;
 pub const MAX_PROVIDER_RETRIES: u32 = 4;
 pub const MAX_LENGTH_RECOVERIES: u32 = 3;
@@ -35,8 +37,10 @@ pub const EXPLORE_MAX_STEPS: usize = 30;
 pub const SUBAGENT_MAX_STEPS: usize = 60;
 const MAX_REPEATED_RESULT_CHARS: usize = 6000;
 const TOOL_RESULT_CHAR_LIMIT: usize = 100_000;
-pub const CLEARED_MARKER: &str = "[Cleared to save context]";
-const CLEARED_GIST_CHARS: usize = 120;
+/// The prefix of a repeated-call result, so the loop can tell a repeat from a real failure.
+const REPEATED_CALL_PREFIX: &str = "This exact ";
+/// Tools that change nothing: running them between two identical shell commands does not make the second one new.
+const STATE_PRESERVING_TOOLS: [&str; 12] = ["read_file", "glob", "grep", "list_directory", "list_skills", "load_skill", "search_skills", "todo_write", "web_fetch", "web_search", "lsp", "shell_output"];
 
 /// Tools whose output is terminal text, where colour codes, progress redraws and repeated lines carry no information.
 const COMPACTED_TOOLS: [&str; 3] = ["run_terminal", "shell_output", "terminal"];
@@ -243,7 +247,10 @@ pub struct Agent {
     pub executor: Arc<Executor>,
     client: reqwest::Client,
     history: Vec<Value>,
-    call_counts: HashMap<String, (u32, String)>,
+    /// Identical-call tracking: how often a call returned the same result, and which generation it was in.
+    call_counts: HashMap<String, (u32, String, u64)>,
+    /// Goes up after every call that may change something (an edit, a new command…), so shell repeats can be told apart.
+    state_generation: u64,
     /// What the user typed while a run was going: added to the conversation before the next model request.
     pub guidance: Arc<std::sync::Mutex<Vec<String>>>,
     /// MCP tools (with a "deferred" flag) and the bridge that runs them.
@@ -378,7 +385,7 @@ pub fn build_user_content(prompt: &str, attachments: &[Value]) -> String {
 impl Agent {
     pub fn new(root: PathBuf, settings: Value, options: AgentOptions, shells: super::shell::BackgroundShells) -> Self {
         let exec_options = super::exec::ExecOptions { env: options.env.clone(), shell_owner: options.shell_owner.clone(), shells: shells.clone(), web: options.web.clone(), skills: super::exec::SkillsConfig { trusted: options.trusted, home: options.home.clone(), store: options.store.clone() } };
-        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default() };
+        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), state_generation: 0, guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default() };
         agent.executor.set_settings(agent.settings.clone());
         agent
     }
@@ -536,24 +543,15 @@ impl Agent {
         (cut > 0).then(|| format!("{cut} large message(s) were shortened to fit the context window."))
     }
 
-    /// Clears the tool results older than the last few messages, then drops the oldest steps while over budget.
-    /// Returns what was done, for the thinking note. The strategy (settings) decides whether old messages are dropped:
-    /// "clear" only clears old tool results, "drop" also removes them.
+    /// Drops the oldest steps while over budget. Returns what was done, for the thinking note. The strategy (settings)
+    /// decides whether old messages are dropped at all. Tool results are never rewritten: rewriting an already-sent
+    /// message invalidates the model's prefix cache.
     pub fn compact(&mut self, budget_tokens: u64) -> Option<String> {
         let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
         if total(&self.history) <= budget_tokens {
             return None;
         }
         let keep = keep_recent_messages(&self.settings);
-        let mut cleared = 0;
-        let keep_from = self.history.len().saturating_sub(keep);
-        for message in self.history[..keep_from].iter_mut() {
-            if message["role"] == "tool" && !message["content"].as_str().unwrap_or("").starts_with(CLEARED_MARKER) {
-                let gist: String = message["content"].as_str().unwrap_or("").chars().take(CLEARED_GIST_CHARS).collect();
-                message["content"] = json!(format!("{CLEARED_MARKER} This older tool result is no longer needed. It began: {gist}"));
-                cleared += 1;
-            }
-        }
         let mut dropped = 0;
         if compaction_strategy(&self.settings) == "drop" {
             while total(&self.history) > budget_tokens && self.history.len() > keep + 1 {
@@ -575,7 +573,7 @@ impl Agent {
         if dropped > 0 {
             self.history.insert(1, json!({ "role": "user", "content": "<system-reminder>Earlier steps of this conversation were removed to save context. Continue from the messages below.</system-reminder>" }));
         }
-        Some(format!("Context compacted: {cleared} old tool results cleared{}.", if dropped > 0 { format!(", {dropped} older messages dropped") } else { String::new() }))
+        Some(format!("Context compacted: {dropped} older messages dropped."))
     }
 
     pub async fn run(&mut self, prompt: &str, mode: &str, attachments: &[Value], specialist: &str, host: &dyn Host, cancel: &CancellationToken) {
@@ -599,6 +597,7 @@ impl Agent {
 
     async fn run_inner(&mut self, prompt: &str, mode: &str, attachments: &[Value], specialist: &str, host: &dyn Host, cancel: &CancellationToken) {
         self.call_counts.clear();
+        self.state_generation = 0;
         self.history.push(json!({ "role": "user", "content": build_user_content(prompt, attachments) }));
         if self.options.subagent.is_none() && !super::hooks::hooks_for(&self.settings["hooks"], "UserPromptSubmit", None).is_empty() {
             let hook = self.run_hooks("UserPromptSubmit", json!({ "prompt": prompt }), None).await;
@@ -634,6 +633,7 @@ impl Agent {
         };
         let (mut failures, mut empty_nudges, mut length_recoveries) = (0u32, 0u32, 0u32);
         let mut forced_answer = String::new();
+        let mut repeat_strikes = 0u32;
         host.status("thinking");
 
         let mut step = 0usize;
@@ -647,6 +647,10 @@ impl Agent {
             }
             if failures >= MAX_CONSECUTIVE_FAILURES && forced_answer.is_empty() {
                 forced_answer = format!("The last {failures} tool calls all failed.");
+            }
+            if repeat_strikes >= MAX_REPEAT_STRIKES && forced_answer.is_empty() {
+                forced_answer = "You kept repeating tool calls whose results you already have.".into();
+                host.thinking("The model keeps repeating identical tool calls; asking it to answer with what it has already gathered.", false);
             }
             let forcing = !forced_answer.is_empty();
             if forcing {
@@ -844,7 +848,11 @@ impl Agent {
                 let mut contents: Vec<(String, String)> = Vec::new();
                 let mut read_only_ids: HashSet<String> = HashSet::new();
                 let mut results: Vec<(ToolCall, ToolResult)> = Vec::new();
-                for (call, result) in self.run_group(group, &mode, &offered, cut_off, host, cancel).await {
+                let group_results = self.run_group(group, &mode, &offered, cut_off, host, cancel).await;
+                // A round where every call was a repeat: count the strike, otherwise reset it.
+                let only_repeats = !group_results.is_empty() && group_results.iter().all(|(_, r)| !r.success && r.error.as_deref().unwrap_or("").starts_with(REPEATED_CALL_PREFIX));
+                repeat_strikes = if only_repeats { repeat_strikes + 1 } else { 0 };
+                for (call, result) in &group_results {
                     round_images.extend(result.images.iter().cloned());
                     if result.success {
                         failures = 0;
@@ -861,7 +869,7 @@ impl Agent {
                         read_only_ids.insert(call.id.clone());
                     }
                     contents.push((call.id.clone(), text));
-                    results.push((call, result));
+                    results.push((call.clone(), result.clone()));
                 }
                 let deferred = deferred_result_ids(&contents, &read_only_ids, round_cap);
                 for (call, result) in results {
@@ -992,7 +1000,12 @@ impl Agent {
 
     fn call_signature(call: &ToolCall) -> String {
         // A shell command is the same command whatever the model writes in its description (it rewords it each time when it loops).
-        let identity = if call.name == "run_terminal" { json!({ "command": call.parameters["command"], "cwd": call.parameters["cwd"] }) } else { call.parameters.clone() };
+        // A sub-agent with the same prompt is the same work, so its prompt is the identity too.
+        let identity = match call.name.as_str() {
+            "run_terminal" => json!({ "command": call.parameters["command"], "cwd": call.parameters["cwd"] }),
+            "task" => json!({ "prompt": call.parameters["prompt"], "subagent_type": call.parameters["subagent_type"] }),
+            _ => call.parameters.clone(),
+        };
         format!("{}:{identity}", call.name)
     }
 
@@ -1019,8 +1032,10 @@ impl Agent {
         let shell = call.name == "run_terminal";
         let signature = Self::call_signature(call);
         let limit = if shell { MAX_IDENTICAL_SHELL_CALLS } else { MAX_IDENTICAL_CALLS };
-        if let Some((count, last)) = self.call_counts.get(&signature) {
-            if *count >= limit - 1 {
+        if let Some((count, last, generation)) = self.call_counts.get(&signature) {
+            // A shell command is only a repeat when nothing that could change it ran since the last one.
+            let stale = shell && *generation != self.state_generation;
+            if *count >= limit - 1 && !stale {
                 let shown: String = if last.chars().count() > MAX_REPEATED_RESULT_CHARS { format!("{}\n...[truncated]", last.chars().take(MAX_REPEATED_RESULT_CHARS).collect::<String>()) } else { last.clone() };
                 let message = format!("This exact {} call was already made {count} times in this request with the same result, shown again below. Do not call it again: use this result and move on to the next step (read a specific file, search for something else, or answer the user).\n\n{shown}", call.name);
                 host.tool_log(&call.name, &format!("Repeated call: returned the earlier result again ({count}x)."), file_path.as_deref());
@@ -1123,11 +1138,12 @@ impl Agent {
         let shell = call.name == "run_terminal";
         let signature = Self::call_signature(call);
         let text = if result.success { result.output.clone() } else { format!("Error: {}", result.error.clone().unwrap_or_else(|| "Tool failed.".into())) };
-        let entry = self.call_counts.entry(signature.clone()).or_insert((0, String::new()));
-        if entry.1 == text { entry.0 += 1 } else { *entry = (1, text.clone()) }
-        // Something other than a read or a command may have changed what the earlier results showed.
+        let entry = self.call_counts.entry(signature.clone()).or_insert((0, String::new(), self.state_generation));
+        if entry.1 == text { entry.0 += 1 } else { *entry = (1, text.clone(), self.state_generation) }
+        // Something other than a read or a command may have changed what the earlier results showed:
+        // the next identical shell command is a new call, not a repeat.
         if !is_read_only_tool(&call.name) && !shell {
-            self.call_counts.retain(|k, _| k == &signature);
+            self.state_generation += 1;
         }
 
         let display = match call.name.as_str() {
@@ -1155,6 +1171,7 @@ impl Agent {
     }
 
     /// The calls of one reply, in order. Consecutive explore sub-agents run at the same time; everything else one by one.
+    /// Returns the calls with their results, so the caller can tell a repeat from a real failure.
     async fn run_group(&mut self, mut group: Vec<ToolCall>, mode: &str, offered: &HashSet<String>, cut_off: bool, host: &dyn Host, cancel: &CancellationToken) -> Vec<(ToolCall, ToolResult)> {
         if group.len() == 1 {
             let result = self.run_one_tool(&mut group[0], mode, offered, cut_off, host, cancel).await;
@@ -1808,7 +1825,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn old_tool_results_are_cleared_then_old_steps_dropped_to_fit() {
+    fn old_steps_are_dropped_to_fit_without_rewriting_tool_results() {
         let (mut agent, _) = {
             let dir = std::env::temp_dir().join("arzeno-compact");
             std::fs::create_dir_all(&dir).unwrap();
@@ -1823,14 +1840,14 @@ pub(crate) mod tests {
         assert!(agent.compact(1_000_000).is_none(), "under budget: nothing happens");
         agent.settings["contextCompactionStrategy"] = json!("drop");
         let note = agent.compact(4500).unwrap();
-        assert!(note.contains("old tool results cleared") && note.contains("dropped"), "{note}");
+        assert!(note.contains("older messages dropped"), "{note}");
         assert_eq!(agent.history[0]["content"], "task", "the first request stays");
         assert!(agent.history[1]["content"].as_str().unwrap().contains("Earlier steps"));
         assert_ne!(agent.history[2]["role"], "tool", "a result never starts the history without its call");
         assert!(agent.history.iter().map(message_tokens).sum::<u64>() <= 4500 + 400);
         let kept = agent.history.last().unwrap();
         assert_eq!(kept["role"], "tool");
-        assert!(!kept["content"].as_str().unwrap().starts_with(CLEARED_MARKER), "the newest results stay whole");
+        assert_eq!(kept["content"].as_str().unwrap(), "x".repeat(4000), "the newest results stay whole");
     }
 
     #[test]
@@ -1849,12 +1866,12 @@ pub(crate) mod tests {
             }
         };
 
-        // The clear strategy only clears old tool results; nothing is dropped.
+        // The clear strategy drops nothing; the whole history stays.
         let mut agent = build(default_settings());
         fill(&mut agent);
         let before = agent.history.len();
         let note = agent.compact(4500).unwrap();
-        assert!(note.contains("old tool results cleared") && !note.contains("dropped"), "{note}");
+        assert!(note.contains("0 older messages dropped"), "{note}");
         assert_eq!(agent.history.len(), before, "the whole history stays");
 
         // The drop strategy also removes older messages.
@@ -1899,7 +1916,7 @@ pub(crate) mod tests {
         run(&mut agent, &host, "hi", "agent").await;
         let body = seen.lock().unwrap()[0].clone();
         let messages = body["messages"].as_array().unwrap();
-        assert!(messages.iter().any(|m| m["role"] == "tool" && !m["content"].as_str().unwrap().starts_with(CLEARED_MARKER)), "an old tool result stayed whole");
+        assert!(messages.iter().any(|m| m["role"] == "tool"), "an old tool result stayed whole");
         assert!(!host.lines().iter().any(|l| l.contains("Context compacted")), "{:?}", host.lines());
     }
 
@@ -1915,11 +1932,11 @@ pub(crate) mod tests {
         }
         let host = Recorder::default();
         run(&mut agent, &host, "hi", "agent").await;
-        assert!(agent.history.iter().all(|m| m["role"] != "tool" || !m["content"].as_str().unwrap_or("").starts_with(CLEARED_MARKER)), "no tool result was rewritten");
+        assert!(agent.history.iter().all(|m| m["role"] != "tool" || m["content"].as_str().unwrap_or("").len() > 100), "no tool result was rewritten");
         assert!(!host.lines().iter().any(|l| l.contains("Context compacted")), "{:?}", host.lines());
         let body = seen.lock().unwrap()[0].clone();
         let messages = body["messages"].as_array().unwrap();
-        assert!(messages.iter().any(|m| m["role"] == "tool" && !m["content"].as_str().unwrap().starts_with(CLEARED_MARKER)), "an old tool result stayed whole");
+        assert!(messages.iter().any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().len() > 100), "an old tool result stayed whole");
     }
 
     #[tokio::test]
@@ -1938,6 +1955,24 @@ pub(crate) mod tests {
         run(&mut agent, &host, "hi", "agent").await;
         assert!(host.lines().iter().any(|l| l.contains("Context compacted")), "{:?}", host.lines());
         assert!(seen.lock().unwrap().len() >= 2, "the request was sent again");
+    }
+
+    #[test]
+    fn compact_never_rewrites_tool_results() {
+        let (mut agent, _) = {
+            let dir = std::env::temp_dir().join("arzeno-compact-rewrite");
+            std::fs::create_dir_all(&dir).unwrap();
+            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
+            (Agent::new(dir.clone(), default_settings(), options, Default::default()), dir)
+        };
+        agent.history.push(json!({ "role": "user", "content": "task" }));
+        for i in 0..20 {
+            agent.history.push(json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "read_file", "arguments": "{}" } }] }));
+            agent.history.push(json!({ "role": "tool", "tool_call_id": format!("c{i}"), "content": "x".repeat(4000) }));
+        }
+        agent.settings["contextCompactionStrategy"] = json!("drop");
+        agent.compact(4500).unwrap();
+        assert!(agent.history.iter().all(|m| m["role"] != "tool" || m["content"].as_str().unwrap().len() > 100), "no tool result was rewritten");
     }
 
     #[test]
@@ -2737,5 +2772,77 @@ pub(crate) mod tests {
         assert!(!tools_of(&ask_request).contains(&"browser".to_string()));
         let system = requests[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("use the browser tool: open the page"), "the prompt tells how to use it");
+    }
+
+    #[tokio::test]
+    async fn a_shell_command_after_a_write_is_not_a_repeat() {
+        // The model writes a file, then runs the same command again. The write changed state, so the command is new.
+        // MAX_IDENTICAL_SHELL_CALLS is 4, so the guard fires on the 4th identical command (count >= limit - 1).
+        let (base, seen) = smart_server(|body| {
+            let reply = match tool_results(&body).len() {
+                0 => tool_reply(vec![("w1", "write_file", json!({ "file_path": "a.txt", "content": "hello" }))]),
+                1..=4 => tool_reply(vec![("s1", "run_terminal", json!({ "command": "cat a.txt" }))]),
+                _ => text_reply("done"),
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "shell-after-write");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "write then read", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        // The first cat (after the write) should have succeeded, not been blocked as a repeat.
+        let second_results = tool_results(&requests[2]);
+        assert!(second_results.iter().any(|r| r.contains("hello")), "the first cat after the write ran: {second_results:?}");
+        // The fourth cat is blocked as a repeat (same command, same generation).
+        let last_results = tool_results(&requests.last().unwrap());
+        assert!(last_results.iter().any(|r| r.contains("This exact run_terminal call was already made")), "{last_results:?}");
+    }
+
+    #[tokio::test]
+    async fn a_task_with_the_same_prompt_counts_as_a_repeat() {
+        // The parent keeps launching the same task. After MAX_IDENTICAL_CALLS it is blocked as a repeat.
+        let (base, seen) = smart_server(|body| {
+            let reply = if is_child(&body) {
+                text_reply("child done")
+            } else if has_tool_result(&body) {
+                tool_reply(vec![("t2", "task", json!({ "description": "do the thing", "prompt": "do the thing", "subagent_type": "explore" }))])
+            } else {
+                tool_reply(vec![("t1", "task", json!({ "description": "do the thing", "prompt": "do the thing", "subagent_type": "explore" }))])
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "task-repeat");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "launch tasks", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        // The last request should contain the repeat message.
+        let last_results = tool_results(&requests.last().unwrap());
+        assert!(last_results.iter().any(|r| r.contains("This exact task call was already made")), "{last_results:?}");
+    }
+
+    #[tokio::test]
+    async fn repeat_strikes_force_an_answer_after_two_all_repeat_rounds() {
+        // The model keeps calling the same tool. After MAX_REPEAT_STRIKES rounds of only repeats, it is forced to answer.
+        let (base, seen) = smart_server(|body| {
+            let reply = if has_tool_result(&body) {
+                // Always the same call, same args -> repeat every time.
+                tool_reply(vec![("r1", "read_file", json!({ "file_path": "nonexistent.txt" }))])
+            } else {
+                tool_reply(vec![("r0", "read_file", json!({ "file_path": "nonexistent.txt" }))])
+            };
+            (reply.0, reply.1, 0)
+        })
+        .await;
+        let (mut agent, _) = agent_for(&base, "repeat-strikes");
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "keep reading", "agent").await;
+        let requests = seen.lock().unwrap().clone();
+        // The last request should contain the forced-answer reminder.
+        let last = requests.last().unwrap();
+        let messages = last["messages"].as_array().unwrap();
+        let has_forced = messages.iter().any(|m| m["content"].as_str().unwrap_or("").contains("Do not call any tool"));
+        assert!(has_forced, "the model was forced to answer after repeated calls: {:?}", messages.iter().rev().take(3).collect::<Vec<_>>());
     }
 }
