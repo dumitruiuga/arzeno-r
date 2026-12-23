@@ -8,6 +8,7 @@ pub mod exec;
 pub mod hooks;
 pub mod host;
 pub mod mcp;
+pub mod model_window;
 pub mod output;
 pub mod overflow;
 pub mod prompt;

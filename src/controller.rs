@@ -1119,18 +1119,9 @@ impl Inner {
         if !status.is_success() {
             return answer(Vec::new(), Some(body["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("The server answered {status}."))));
         }
-        let models: Vec<Value> = body["data"]
-            .as_array()
-            .or_else(|| body["models"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|m| {
-                let id = m["id"].as_str().or_else(|| m["name"].as_str())?;
-                let context = m["context_length"].as_u64().or_else(|| m["max_input_tokens"].as_u64()).or_else(|| m["max_model_len"].as_u64()).or_else(|| m["meta"]["n_ctx_train"].as_u64()).or_else(|| m["max_context_length"].as_u64());
-                Some(json!({ "id": id, "contextLength": context }))
-            })
-            .collect();
-        let mut models = models;
+        let listing = body["data"].as_array().or_else(|| body["models"].as_array()).cloned().unwrap_or_default();
+        let probe_url = (!anthropic).then_some(config.base_url.as_str());
+        let mut models = crate::agent::model_window::with_context_lengths(&listing, probe_url, &config.api_key).await;
         if anthropic {
             models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         }
@@ -1952,6 +1943,24 @@ mod tests {
         assert!(got2.iter().any(|m| m["type"] == "prompts-cancelled"));
         assert!(!r2.root.join("b.txt").exists());
         assert!(!r2.controller.is_working());
+    }
+
+    #[tokio::test]
+    async fn the_page_learns_the_goal_the_agent_works_toward() {
+        let (base, _) = fake_server(vec![tool_reply(vec![("g1", "goal", json!({ "action": "set", "objective": "tests pass" }))]), tool_reply(vec![("g2", "goal", json!({ "action": "complete", "reason": "ran them: all pass" }))]), text_reply("done")]).await;
+        let mut r = rig("goal", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut settings = crate::settings::default_settings();
+        settings["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "m", "apiKey": "" }]);
+        settings["activeProviderId"] = json!("fake");
+        settings["deferRareTools"] = json!(false);
+        r.controller.handle(json!({ "type": "settings-change", "settings": settings }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "go" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        let goals: Vec<Value> = got.iter().filter(|m| m["type"] == "goal").map(|m| m["goal"].clone()).collect();
+        assert!(goals.contains(&json!("tests pass")), "{goals:?}");
+        assert_eq!(goals.last(), Some(&Value::Null));
     }
 
     #[tokio::test]
