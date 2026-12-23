@@ -156,10 +156,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Each system makes different files, so a pattern with no match is skipped. The macOS app does not update
-          # itself (it is not signed), and its two builds would overwrite each other's latest-mac.yml.
-          shopt -s nullglob
-          installers=(desktop/dist/*.exe desktop/dist/*.AppImage desktop/dist/*.deb desktop/dist/*.dmg desktop/dist/*.zip desktop/dist/*.blockmap desktop/dist/latest.yml desktop/dist/latest-linux.yml)
+          # Each system makes different files: only the ones that exist are listed. The macOS app does not update itself
+          # (it is not signed), and its two builds would overwrite each other's latest-mac.yml.
+          installers=()
+          for file in desktop/dist/*.exe desktop/dist/*.AppImage desktop/dist/*.deb desktop/dist/*.dmg desktop/dist/*.zip desktop/dist/*.blockmap desktop/dist/latest.yml desktop/dist/latest-linux.yml; do
+            if [ -f "$file" ]; then installers+=("$file"); fi
+          done
           if [ ${#installers[@]} -eq 0 ]; then
             echo "No installers found in desktop/dist." >&2
             exit 1
