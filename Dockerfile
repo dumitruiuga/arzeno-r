@@ -44,7 +44,7 @@ RUN sed -i 's/\r$//' /usr/local/bin/arzeno-entrypoint && chmod 755 /usr/local/bi
 LABEL org.opencontainers.image.title="Arzeno (Rust)" \
       org.opencontainers.image.description="Arzeno, the autonomous coding agent: Rust server and web UI" \
       org.opencontainers.image.licenses="LicenseRef-Arzeno-Free-Personal-Use" \
-      org.opencontainers.image.source="https://github.com/dumitruiuga/arzeno"
+      org.opencontainers.image.source="https://github.com/dumitruiuga/arzeno-r"
 
 ENV HOME=/data/home \
     ARZENO_PROJECTS_ROOT=/projects \

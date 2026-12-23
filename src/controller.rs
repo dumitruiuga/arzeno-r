@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::server::updates;
 use crate::agent::run::{Agent, AgentOptions, Approval, ApprovalMeta, Host};
 use crate::agent::shell::BackgroundShells;
 use crate::config::{agent_environment, ServerConfig};
@@ -24,6 +25,7 @@ use crate::storage::{workspace_id, StateStore};
 const EVENTS_KEPT: usize = 300;
 const CONVERSATIONS_KEPT: usize = 30;
 const NEW_CONVERSATION: &str = "New conversation";
+const UPDATE_CHECK: &str = "arzeno.update.check";
 
 /// What every controller of the server shares.
 pub struct AppContext {
@@ -319,7 +321,14 @@ impl Controller {
             let _ = reply.send(value);
         };
         match message["type"].as_str().unwrap_or("") {
-            "webview-ready" => inner.initial_state(reply),
+            "webview-ready" => {
+                inner.initial_state(reply);
+                // The header offers a newer version without opening Settings. Tests do not call GitHub.
+                if !cfg!(test) {
+                    let inner = inner.clone();
+                    tokio::spawn(async move { inner.check_update(false).await });
+                }
+            }
             "mode-change" => {
                 let mode = message["mode"].as_str().filter(|m| !m.is_empty()).unwrap_or("agent").to_string();
                 inner.st.lock().unwrap().mode = mode.clone();
@@ -359,6 +368,11 @@ impl Controller {
             }
             "delete-conversation" => inner.delete_conversation(&text(&message, "id")),
             "stop-agent" => inner.stop_active(),
+            "check-update" => {
+                let (inner, force) = (inner.clone(), message["force"] == json!(true));
+                tokio::spawn(async move { inner.check_update(force).await });
+            }
+            "install-update" => inner.emit(json!({ "type": "update-info", "info": updates::info(inner.ctx.state.get::<Value>(UPDATE_CHECK).as_ref(), json!({ "installMessage": updates::install_hint() })) })),
             "compress-context" => {
                 let inner = inner.clone();
                 tokio::spawn(async move { inner.compress().await });
@@ -1030,6 +1044,24 @@ impl Inner {
         self.st.lock().unwrap().pending_prompts.retain(|(p, _, _)| p != id);
         if let Some(tx) = self.prompts.lock().unwrap().remove(id) {
             let _ = tx.send(answer);
+        }
+    }
+
+    /// The About section's update check. A check from the last 12 hours is reused unless forced.
+    async fn check_update(&self, force: bool) {
+        let send = |checked: Option<&Value>, extra: Value| self.emit(json!({ "type": "update-info", "info": updates::info(checked, extra) }));
+        let cached = self.ctx.state.get::<Value>(UPDATE_CHECK);
+        if !force && cached.as_ref().and_then(|c| c["checkedAt"].as_u64()).is_some_and(|at| now_ms().saturating_sub(at) < updates::CHECK_INTERVAL_MS) {
+            return send(cached.as_ref(), json!({}));
+        }
+        send(cached.as_ref(), json!({ "checking": true }));
+        match updates::fetch().await {
+            Ok(releases) => {
+                let checked = updates::result(&releases, updates::CURRENT, now_ms());
+                self.ctx.state.update(UPDATE_CHECK, checked.clone());
+                send(Some(&checked), json!({}));
+            }
+            Err(error) => send(cached.as_ref(), json!({ "error": format!("Could not check for updates ({error}). The releases are on {}.", updates::RELEASES_PAGE) })),
         }
     }
 

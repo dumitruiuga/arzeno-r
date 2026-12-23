@@ -3,7 +3,9 @@
 <p align="center">
   <img alt="Rust" src="https://img.shields.io/badge/server-Rust-f97316?logo=rust&logoColor=white">
   <img alt="axum + tokio" src="https://img.shields.io/badge/axum%20%2B%20tokio-single%20binary-9a3412">
-  <a href="#self-hosted-server-docker"><img alt="Docker" src="https://img.shields.io/badge/docker-ready-f97316?logo=docker&logoColor=white"></a>
+  <a href="https://github.com/dumitruiuga/arzeno-r/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/dumitruiuga/arzeno-r?include_prereleases&color=f97316"></a>
+  <a href="https://github.com/dumitruiuga/arzeno-r/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/dumitruiuga/arzeno-r/total?color=f97316"></a>
+  <a href="#self-hosted-server-docker"><img alt="Docker" src="https://img.shields.io/badge/docker-ghcr.io-f97316?logo=docker&logoColor=white"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-d9531e">
   <a href="#license"><img alt="License" src="https://img.shields.io/badge/license-free%20for%20personal%20use-9a3412"></a>
 </p>
@@ -18,9 +20,9 @@ The UI shows an orange mark and a **Rust** badge next to the name, and the tab i
 
 | | | |
 |---|---|---|
-| **Self-hosted** | [**Docker image**](#self-hosted-server-docker) | `docker build -t arzeno-rust .` |
+| **Self-hosted** | [**Docker image**](#self-hosted-server-docker) | `docker pull ghcr.io/dumitruiuga/arzeno-r` |
 | **From source** | [**Build with cargo**](#build-and-run) | `cargo run`, then open `http://127.0.0.1:8765` |
-| **Release binaries** | Windows, Linux, macOS, with the web UI | built by the release workflow when a `vX.Y.Z` tag is pushed |
+| **Release binaries** | [**Download for Windows, Linux, macOS**](https://github.com/dumitruiuga/arzeno-r/releases/latest) | the server and the web UI: `.zip` (Windows x64), `.tar.gz` (Linux x64, macOS arm64) |
 
 ## See it work
 
@@ -105,6 +107,8 @@ On Windows the project was developed with `rustup` `stable-x86_64-pc-windows-gnu
 ## Self-hosted server (Docker)
 
 Arzeno runs on a server or a NAS and is used from any browser (PC or phone). Projects are folders inside one projects volume.
+
+Each release publishes the image `ghcr.io/dumitruiuga/arzeno-r` (tags: the version and `latest`, x64). Use it in place of `arzeno-rust` below to skip the build.
 
 ```bash
 docker build -t arzeno-rust .

@@ -10,6 +10,7 @@ pub mod file_service;
 pub mod git;
 pub mod http;
 pub mod project_hub;
+pub mod updates;
 pub mod user_shell;
 
 use std::net::SocketAddr;

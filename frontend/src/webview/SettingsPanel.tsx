@@ -707,7 +707,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
               {updateInfo.installing ? t('about.installing') : t('about.install')}
             </button>
           )}
-          <a className="settings-button" href={updateInfo?.releasesUrl || 'https://github.com/dumitruiuga/arzeno/releases'} target="_blank" rel="noreferrer">{t('about.releases')}</a>
+          <a className="settings-button" href={updateInfo?.releasesUrl || 'https://github.com/dumitruiuga/arzeno-r/releases'} target="_blank" rel="noreferrer">{t('about.releases')}</a>
         </div>
         {updateInfo && !updateInfo.canInstall && updateInfo.installHint && <p className="settings-hint">{updateInfo.installHint}</p>}
       </section>
