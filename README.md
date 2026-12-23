@@ -20,9 +20,11 @@ The UI shows an orange mark and a **Rust** badge next to the name, and the tab i
 
 | | | |
 |---|---|---|
+| **Desktop app** | [**Download for Windows, macOS, Linux**](https://github.com/dumitruiuga/arzeno-r/releases/latest) | installer and portable `.exe`, `.dmg`, `.AppImage`, `.deb` |
+| **VS Code extension** | [**Download the `.vsix` for your system**](https://github.com/dumitruiuga/arzeno-r/releases/latest) | `code --install-extension arzeno-r-<version>-<system>.vsix` |
 | **Self-hosted** | [**Docker image**](#self-hosted-server-docker) | `docker pull ghcr.io/dumitruiuga/arzeno-r` |
 | **From source** | [**Build with cargo**](#build-and-run) | `cargo run`, then open `http://127.0.0.1:8765` |
-| **Release binaries** | [**Download for Windows, Linux, macOS**](https://github.com/dumitruiuga/arzeno-r/releases/latest) | the server and the web UI: `.zip` (Windows x64), `.tar.gz` (Linux x64, macOS arm64) |
+| **Server binaries** | [**Download for Windows, Linux, macOS**](https://github.com/dumitruiuga/arzeno-r/releases/latest) | the server and the web UI: `.zip` (Windows x64), `.tar.gz` (Linux x64, macOS arm64 and x64) |
 
 ## See it work
 
@@ -108,7 +110,7 @@ On Windows the project was developed with `rustup` `stable-x86_64-pc-windows-gnu
 
 Arzeno runs on a server or a NAS and is used from any browser (PC or phone). Projects are folders inside one projects volume.
 
-Each release publishes the image `ghcr.io/dumitruiuga/arzeno-r` (tags: the version and `latest`, x64). Use it in place of `arzeno-rust` below to skip the build.
+Each release publishes the image `ghcr.io/dumitruiuga/arzeno-r` (tags: the version and `latest`, amd64 and arm64). Use it in place of `arzeno-rust` below to skip the build.
 
 ```bash
 docker build -t arzeno-rust .
@@ -157,9 +159,13 @@ A model server on the same host is reached at `http://host.docker.internal:11434
 
 The whole test suite passes on Linux too (Debian, with Chromium and Node): `docker run --rm -v <this folder>:/src -w /src -e CARGO_TARGET_DIR=/target -v arzeno-target:/target <image with rust, node, git, ripgrep, chromium> cargo test`.
 
+## Desktop app
+
+`desktop/` is the window around the server: it starts the server on a free local port, signs in by itself and asks for the project folder (**File → Open Folder** changes it). No account or password to set up. To build it: `cargo build --release`, copy the binary, `web/`, `LICENSE` and `THIRD_PARTY_NOTICES.md` into `desktop/stage/`, then `npm ci && npm run dist` in `desktop/`. The installers are not code-signed, so Windows and macOS warn on first start.
+
 ## VS Code extension
 
-`vscode-extension/` holds **Arzeno-R**, an extension that starts this server on a free local port and shows the chat in the sidebar, working on the folder you have open. `npm run package` there builds the release server, copies it and the web UI into the extension and runs `vsce` for your system. It is not part of the releases yet.
+`vscode-extension/` holds **Arzeno-R**, an extension that starts this server on a free local port and shows the chat in the sidebar, working on the folder you have open. `npm run package` there builds the release server, copies it and the web UI into the extension and runs `vsce` for your system. Each release attaches it for Windows x64, Linux x64 and macOS (arm64 and x64).
 
 ## Layout
 
@@ -187,7 +193,7 @@ The whole test suite passes on Linux too (Debian, with Chromium and Node): `dock
 - **Safety and suggestions:** secrets are masked before a request leaves for the model (Settings), agent commands can be confined with `bubblewrap` (Linux; in Docker add `--security-opt seccomp=unconfined` to `docker run`, or bubblewrap cannot start) and have secrets removed from their environment, and the next requests are suggested after a run.
 
 **Not yet**
-- A file watcher (the file tree refreshes when you ask), telling the agent which file is open in the editor, per-model cost tracking, the update badge, reading or writing outside the project with approval, and a desktop app shell.
+- A file watcher (the file tree refreshes when you ask), telling the agent which file is open in the editor, per-model cost tracking, reading or writing outside the project with approval.
 - The extension does not yet open files or diffs in the editor.
 
 ## License

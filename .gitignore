@@ -5,3 +5,8 @@ vscode-extension/out/
 vscode-extension/bin/
 vscode-extension/web/
 vscode-extension/*.vsix
+
+desktop/node_modules/
+desktop/dist/
+desktop/stage/
+vscode-extension/THIRD_PARTY_NOTICES.md

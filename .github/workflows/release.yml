@@ -1,6 +1,7 @@
-# Release: runs on a version tag (v0.1.0). Publishes the server binaries (the VS Code extension is left out for now)
-# and the Docker image (ghcr.io). The release is a draft until every job has finished, then it is published.
-# Needs no secrets: the image goes to ghcr.io with the workflow's own token.
+# Release: runs on a version tag (v0.1.0) and publishes the desktop installers, the VS Code extension, the server
+# binaries and the Docker image (ghcr.io). Each job uploads its own files straight to the release, which stays a draft
+# until every job has finished. Run by hand, it builds everything without releasing. Needs no secrets except VSCE_PAT
+# (optional, Marketplace publishing, which never blocks the release).
 name: Release
 
 on:
@@ -76,55 +77,114 @@ jobs:
           case "$VERSION" in 0.*|*-*) PRERELEASE="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" --draft --title "Arzeno (Rust) $VERSION" --generate-notes $PRERELEASE
 
-  server:
-    name: Server binary (${{ matrix.name }})
+  # One machine per system: the server, its archive, the desktop installers and the VS Code extension made from it.
+  package:
+    name: Build (${{ matrix.name }})
     needs: [check, test, create-release]
+    # Also without a release (run by hand): then nothing is uploaded.
+    if: ${{ always() && needs.test.result == 'success' && needs.create-release.result != 'failure' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            name: Linux x64
-            asset: arzeno-linux-x64.tar.gz
-          - os: windows-latest
-            name: Windows x64
-            asset: arzeno-windows-x64.zip
-          - os: macos-latest
-            name: macOS arm64
-            asset: arzeno-macos-arm64.tar.gz
+          - { os: windows-latest, name: Windows x64, target: x86_64-pc-windows-msvc, asset: arzeno-windows-x64.zip, builder: --win --x64, vsce: win32-x64 }
+          # An older Linux, so the binaries also run on distributions with an older glibc.
+          - { os: ubuntu-22.04, name: Linux x64, target: x86_64-unknown-linux-gnu, asset: arzeno-linux-x64.tar.gz, builder: --linux --x64, vsce: linux-x64 }
+          - { os: macos-latest, name: macOS arm64, target: aarch64-apple-darwin, asset: arzeno-macos-arm64.tar.gz, builder: --mac --arm64, vsce: darwin-arm64 }
+          - { os: macos-latest, name: macOS x64, target: x86_64-apple-darwin, asset: arzeno-macos-x64.tar.gz, builder: --mac --x64, vsce: darwin-x64 }
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      VSCE_PAT: ${{ secrets.VSCE_PAT }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
-      - name: Pack the binary with the web UI and the licences
+        with:
+          key: ${{ matrix.target }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Web UI
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Pack the server with the web UI and the licences
         shell: bash
         run: |
-          mkdir -p pack/arzeno
-          cp target/release/arzeno* pack/arzeno/ 2>/dev/null || true
-          rm -f pack/arzeno/*.d pack/arzeno/*.pdb
-          cp -r web pack/arzeno/web
-          cp LICENSE THIRD_PARTY_NOTICES.md README.md pack/arzeno/
+          exe=""; [ "$RUNNER_OS" = "Windows" ] && exe=".exe"
+          mkdir -p desktop/stage pack/arzeno
+          cp "target/${{ matrix.target }}/release/arzeno$exe" desktop/stage/
+          cp -r web desktop/stage/web
+          cp LICENSE THIRD_PARTY_NOTICES.md desktop/stage/
+          cp -r desktop/stage/. pack/arzeno/
+          cp README.md pack/arzeno/
           cd pack
           case "${{ matrix.asset }}" in
             *.zip) 7z a "../${{ matrix.asset }}" arzeno >/dev/null ;;
             *) tar -czf "../${{ matrix.asset }}" arzeno ;;
           esac
+      - name: Desktop app
+        working-directory: desktop
+        shell: bash
+        env:
+          # Not code-signed yet: no certificate is looked for on the runner.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm ci --no-audit --no-fund
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npx electron-builder ${{ matrix.builder }} --publish never
+      - name: VS Code extension
+        working-directory: vscode-extension
+        shell: bash
+        env:
+          ARZENO_BINARY: desktop/stage/arzeno${{ runner.os == 'Windows' && '.exe' || '' }}
+          ARZENO_VSCE_TARGET: ${{ matrix.vsce }}
+        run: |
+          npm ci --no-audit --no-fund
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          node scripts/package.js --no-cargo
       - name: Upload to the draft release
         if: github.ref_type == 'tag'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --clobber
+        run: |
+          # Each system makes different files, so a pattern with no match is skipped. The macOS app does not update
+          # itself (it is not signed), and its two builds would overwrite each other's latest-mac.yml.
+          shopt -s nullglob
+          installers=(desktop/dist/*.exe desktop/dist/*.AppImage desktop/dist/*.deb desktop/dist/*.dmg desktop/dist/*.zip desktop/dist/*.blockmap desktop/dist/latest.yml desktop/dist/latest-linux.yml)
+          if [ ${#installers[@]} -eq 0 ]; then
+            echo "No installers found in desktop/dist." >&2
+            exit 1
+          fi
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" "${installers[@]}" vscode-extension/*.vsix --clobber
+      - name: Publish to the Visual Studio Marketplace (only when VSCE_PAT is set)
+        if: github.ref_type == 'tag' && env.VSCE_PAT != ''
+        # A failure here (token, publisher) must not stop the GitHub release.
+        continue-on-error: true
+        working-directory: vscode-extension
+        shell: bash
+        run: npx vsce publish --packagePath *.vsix -p "$VSCE_PAT"
 
-  image:
-    name: Docker image (ghcr.io)
+  # One build per architecture, each on a machine of that architecture (no emulation), pushed by digest; the next job
+  # joins the two into one multi-architecture tag.
+  docker:
+    name: Docker image (${{ matrix.arch }})
     needs: [check, test]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: amd64, platform: linux/amd64, runner: ubuntu-latest }
+          - { arch: arm64, platform: linux/arm64, runner: ubuntu-24.04-arm }
     permissions:
       contents: read
       packages: write
@@ -135,28 +195,68 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest
-      - uses: docker/build-push-action@v6
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          # Pushed by digest only; the tags are put on in the next job, once both architectures exist.
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          # Layers (dependencies, Chromium) are kept in the GitHub Actions cache, one per architecture.
+          cache-from: type=gha,scope=server-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=server-${{ matrix.arch }}
+      - name: Keep the digest
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-manifest:
+    name: Docker image (GHCR)
+    needs: [check, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the multi-architecture image
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
+        # The version tag, and latest, which always points to the newest build.
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$VERSION" -t "$IMAGE:latest" $(printf "$IMAGE@sha256:%s " *)
+      - name: Check the result
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
 
   publish-release:
     name: Publish the release
-    # Only when every binary and the image succeeded; otherwise it stays a draft.
-    if: ${{ always() && github.ref_type == 'tag' && needs.server.result == 'success' && needs.image.result == 'success' }}
-    needs: [server, image]
+    # Only when every build and the image succeeded; otherwise it stays a draft.
+    if: ${{ always() && github.ref_type == 'tag' && needs.package.result == 'success' && needs.docker-manifest.result == 'success' }}
+    needs: [create-release, package, docker-manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: write

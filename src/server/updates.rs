@@ -48,7 +48,7 @@ pub fn result(releases: &[Value], current: &str, now: u64) -> Value {
 
 /// What the About section shows: the last check (if any) plus the given changes.
 pub fn info(checked: Option<&Value>, extra: Value) -> Value {
-    let mut info = json!({ "current": CURRENT, "available": false, "canInstall": false, "installHint": HINT, "releasesUrl": RELEASES_PAGE });
+    let mut info = json!({ "current": CURRENT, "available": false, "canInstall": false, "installHint": install_hint(), "releasesUrl": RELEASES_PAGE });
     for part in [checked, Some(&extra)].into_iter().flatten().filter_map(Value::as_object) {
         for (key, value) in part.iter().filter(|(_, v)| !v.is_null()) {
             info[key] = value.clone();
@@ -61,8 +61,9 @@ pub fn info(checked: Option<&Value>, extra: Value) -> Value {
     info
 }
 
-pub fn install_hint() -> &'static str {
-    HINT
+/// The desktop app, which updates itself, says so instead.
+pub fn install_hint() -> String {
+    std::env::var("ARZENO_UPDATE_HINT").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| HINT.to_string())
 }
 
 pub async fn fetch() -> Result<Vec<Value>, String> {

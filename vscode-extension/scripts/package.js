@@ -19,7 +19,8 @@ function run(command, commandArgs, options = {}) {
 }
 
 if (!args.includes('--no-cargo')) run('cargo', ['build', '--release'], { cwd: root });
-const binary = path.join(root, 'target', 'release', `arzeno${exe}`);
+// The release build passes the server it compiled (and for which system), which may be a cross-compiled one.
+const binary = process.env.ARZENO_BINARY ? path.resolve(root, process.env.ARZENO_BINARY) : path.join(root, 'target', 'release', `arzeno${exe}`);
 if (!fs.existsSync(binary)) throw new Error(`${binary} not found. Build the server first (cargo build --release).`);
 if (!fs.existsSync(path.join(root, 'web', 'index.html'))) throw new Error('The web UI is missing: run "npm run build" in the frontend folder.');
 
@@ -36,7 +37,7 @@ if (args.includes('--server-only')) process.exit(0);
 run('npx', ['tsc', '-p', '.'], { cwd: extension });
 const version = require(path.join(extension, 'package.json')).version;
 const targets = { 'win32-x64': 'win32-x64', 'win32-arm64': 'win32-arm64', 'linux-x64': 'linux-x64', 'linux-arm64': 'linux-arm64', 'darwin-x64': 'darwin-x64', 'darwin-arm64': 'darwin-arm64' };
-const target = targets[`${process.platform}-${process.arch}`];
+const target = process.env.ARZENO_VSCE_TARGET || targets[`${process.platform}-${process.arch}`];
 const out = path.join(extension, `arzeno-r-${version}${target ? `-${target}` : ''}.vsix`);
 run('npx', ['vsce', 'package', ...(target ? ['--target', target] : []), '--allow-missing-repository', '--skip-license', '-o', out], { cwd: extension });
 console.log(`\nBuilt ${out}\nInstall it with:  code --install-extension "${out}"`);

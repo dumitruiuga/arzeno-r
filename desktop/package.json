@@ -1,0 +1,39 @@
+{
+  "name": "arzeno-r-desktop",
+  "productName": "Arzeno-R",
+  "description": "Arzeno, the autonomous coding agent, powered by the Rust server, in its own window.",
+  "version": "0.1.8",
+  "author": "Arzeno",
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --publish never"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "electron": "^33.4.11",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "ro.arzeno.rust.desktop",
+    "productName": "Arzeno-R",
+    "copyright": "Arzeno",
+    "directories": { "output": "dist", "buildResources": "build" },
+    "files": ["main.js", "package.json"],
+    "extraResources": [
+      { "from": "stage", "to": "server" }
+    ],
+    "win": { "target": ["nsis", "portable"] },
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "artifactName": "Arzeno-R-Setup-${version}.${ext}" },
+    "portable": { "artifactName": "Arzeno-R-${version}-portable.${ext}" },
+    "mac": { "target": ["dmg", "zip"], "category": "public.app-category.developer-tools", "artifactName": "Arzeno-R-${version}-${arch}.${ext}" },
+    "linux": { "target": ["AppImage", "deb"], "category": "Development", "maintainer": "Arzeno", "executableName": "arzeno-r" },
+    "appImage": { "artifactName": "Arzeno-R-${version}-${arch}.${ext}" },
+    "deb": { "artifactName": "arzeno-r_${version}_${arch}.${ext}", "afterInstall": "linux/after-install.sh", "afterRemove": "linux/after-remove.sh" },
+    "publish": { "provider": "github", "owner": "dumitruiuga", "repo": "arzeno-r" }
+  }
+}

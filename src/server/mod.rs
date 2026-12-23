@@ -372,7 +372,8 @@ async fn local_login(State(state): State<ServerState>, Extension(addr): Extensio
         if !auth.has_account() {
             auth.start_first_run();
             let setup = auth.issue_setup_token();
-            auth.create_account(Some(&setup), "vscode", &auth::random_token(24)).map_err(|e| ApiError::new(500, e.error))?;
+            let name = std::env::var("ARZENO_LOCAL_USER").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "vscode".into());
+            auth.create_account(Some(&setup), &name, &auth::random_token(24)).map_err(|e| ApiError::new(500, e.error))?;
         }
         auth.create_session(true, agent.as_deref(), Some(&addr.0))
     };
