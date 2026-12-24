@@ -1070,17 +1070,19 @@ impl Inner {
         if self.runs.lock().unwrap().contains_key(&active) {
             return;
         }
+        let agent = self.agent_for(&active);
+        // Busy with an earlier summary: pressing the button again changes nothing.
+        let Ok(mut agent) = agent.try_lock() else { return };
         self.cancel_suggestion(&active);
         // Kept with the suggestions: a new request or Stop ends the summary the same way, and nothing changes.
         let cancel = CancellationToken::new();
         self.suggestions.lock().unwrap().insert(active.clone(), cancel.clone());
-        let agent = self.agent_for(&active);
         self.emit(json!({ "type": "agent-status", "status": "thinking" }));
         self.emit(json!({ "type": "agent-message", "role": "thinking", "content": "Summarizing the conversation (this can take a while on slow models)..." }));
-        let done = agent.lock().await.summarize_history(&cancel).await;
+        let done = agent.summarize_history(&cancel, &mut |text, streaming| self.emit(json!({ "type": "agent-message", "role": "thinking", "content": text, "streaming": streaming }))).await;
+        drop(agent);
         let outcome = match &done {
-            Ok(Some(summary)) => {
-                self.emit(json!({ "type": "agent-message", "role": "thinking", "content": format!("Conversation compacted.\n\n{summary}") }));
+            Ok(Some(_)) => {
                 "Context compressed into a summary.".to_string()
             }
             Ok(None) => "Context is already compact.".to_string(),

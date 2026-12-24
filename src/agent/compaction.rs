@@ -25,8 +25,14 @@ fn clip(text: &str, limit: usize, head: usize, gap: &str) -> String {
 }
 
 /// The history as plain text for the summarizer: long messages keep head and tail, and the whole is capped.
-pub fn source(history: &[Value], budget_tokens: u64) -> String {
-    let text = history
+/// The most one summary request reads: a local server then answers before the idle timeout, whatever the history's size.
+const PART_CHARS: usize = 48_000;
+
+/// The conversation as text, cut between messages into parts small enough to be summarized one at a time.
+pub fn parts(history: &[Value], budget_tokens: u64) -> Vec<String> {
+    let size = (budget_tokens as usize * 12 / 5).clamp(16_000, PART_CHARS);
+    let mut parts: Vec<String> = Vec::new();
+    history
         .iter()
         .map(|m| {
             let calls: String = m["tool_calls"].as_array().into_iter().flatten().map(|c| format!("\n-> {}({})", c["function"]["name"].as_str().unwrap_or(""), c["function"]["arguments"].as_str().unwrap_or("").chars().take(600).collect::<String>())).collect();
@@ -34,18 +40,23 @@ pub fn source(history: &[Value], budget_tokens: u64) -> String {
             let label = if role == "tool" { "tool result" } else { role };
             format!("[{label}]\n{}{calls}", clip(&text_of(m), 4000, 2000, "\n...\n"))
         })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let limit = (budget_tokens as usize * 12 / 5).max(16_000);
-    clip(&text, limit, limit * 3 / 10, "\n\n...[middle omitted]...\n\n")
+        .for_each(|entry| match parts.last_mut() {
+            Some(part) if part.len() + entry.len() + 2 <= size => {
+                part.push_str("\n\n");
+                part.push_str(&entry);
+            }
+            _ => parts.push(entry),
+        });
+    parts
 }
 
-pub fn request(source: &str, max_tokens: u64) -> ChatRequest {
+/// What the summary must contain; `conversation` says where the model finds it.
+pub fn instruction(conversation: &str, max_tokens: u64) -> String {
     // Well under the limit (a word is more than a token in some languages), so it is finished before being cut off.
     let words = ((max_tokens * 45 / 100 + 25) / 50 * 50).max(150);
     let most = words * 13 / 10;
-    let prompt = format!(
-        r#"Write a detailed summary of the conversation below so another instance can continue the work seamlessly. Use these sections:
+    format!(
+        r#"Write a detailed summary of the conversation {conversation} so another instance can continue the work seamlessly. Use these sections:
 1. Primary request and intent - every explicit user request, in detail.
 2. Key technical concepts - technologies, frameworks, conventions.
 3. Files and code sections - each file examined, modified or created, why it matters, and the important code snippets or exact changes.
@@ -58,12 +69,12 @@ pub fn request(source: &str, max_tokens: u64) -> ChatRequest {
 10. Next step - the single next step that directly continues the current work, quoting the most recent instruction it serves.
 Style: telegraphic and dense, to fit as much exact detail as possible in few tokens. Use short lines and lists; no filler, no repetition between sections, no restating the instructions above. For files that were only read, give one line (path, role, line ranges that matter) and do not paste their content, unless the content is collected data (section 4). Prefer exact identifiers, paths, numbers and error text over paraphrase.
 Length: aim for about {words} words in total, and never more than {most}: you are cut off at the limit, and a cut-off summary is lost, so finish every section. If space runs short, shorten the long sections (3, 6, 9) before leaving out the later ones.
-Write the summary in the same language as the user.
+Write the summary in the same language as the user."#
+    )
+}
 
-<conversation>
-{source}
-</conversation>"#
-    );
+pub fn request(source: &str, max_tokens: u64) -> ChatRequest {
+    let prompt = format!("{}\n\n<conversation>\n{source}\n</conversation>", instruction("below", max_tokens));
     ChatRequest {
         messages: vec![json!({ "role": "system", "content": SYSTEM }), json!({ "role": "user", "content": prompt })],
         temperature: Some(0.0),

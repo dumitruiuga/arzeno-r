@@ -113,6 +113,17 @@ async fn complete_masked(redactor: Option<&Redactor>, client: &reqwest::Client, 
     Ok(done)
 }
 
+/// How often one run asks for smaller steps after a reply the server could not read, and how small those are.
+const MAX_UNREADABLE_REPLIES: u32 = 3;
+const PART_SUMMARY_TOKENS: u64 = 1_500;
+const SMALL_PART_LINES: usize = 150;
+
+/// llama.cpp refuses a whole reply whose tool call (or template syntax) its parser cannot read.
+fn unreadable_output(error: &ProviderError) -> bool {
+    let text = error.to_string().to_lowercase();
+    text.contains("does not match the expected") || text.contains("failed to parse input")
+}
+
 /// One question to the active model, answered in text (no tools): the helper calls such as "Enhance prompt".
 pub async fn ask_model(settings: &Value, project_root: &std::path::Path, system: &str, user: &str, temperature: f64) -> Result<String, String> {
     let provider = active_provider(settings).ok_or("No model is set up. Open Settings and add a provider.")?;
@@ -317,26 +328,122 @@ impl Agent {
         self.compact_with(budget_tokens, drop)
     }
 
-    /// The Compress context button: the history becomes one message with a summary the model writes and what the user
+    /// The Compress context button, and the automatic compaction of a full window: the history becomes one message with a summary the model writes and what the user
     /// asked, verbatim. Unchanged (an error, or None) when there is nothing to gain or no usable summary came.
-    pub async fn summarize_history(&mut self, cancel: &CancellationToken) -> Result<Option<String>, String> {
+    pub async fn summarize_history(&mut self, cancel: &CancellationToken, progress: &mut (dyn FnMut(&str, bool) + Send)) -> Result<Option<String>, String> {
+        let prefix = self.settled.clone();
+        self.summarize_with(prefix, cancel, progress).await
+    }
+
+    /// `prefix` is the system prompt and tools of the last request, when there was one.
+    async fn summarize_with(&mut self, prefix: Option<(String, Vec<Value>)>, cancel: &CancellationToken, progress: &mut (dyn FnMut(&str, bool) + Send)) -> Result<Option<String>, String> {
         if self.history.len() < 2 {
             return Ok(None);
         }
         let provider = active_provider(&self.settings).ok_or("No model is set up.")?;
         let window = self.learned_window.map(|l| l.min(context_window(&self.settings))).unwrap_or_else(|| context_window(&self.settings));
         let budget = window.saturating_sub(output_token_budget(window)).max(2000);
-        let source = compaction::source(&self.history, budget);
-        let summary_tokens = (budget * 6 / 100).clamp(1200, 24_000);
+        let summary_tokens = (budget * 6 / 100).clamp(1200, 8_000);
+        // While the conversation still fits, it is asked about as it is, so the server reuses its prompt cache.
+        let cached = match prefix {
+            Some(prefix) => self.summary_in_place(&provider, prefix, window, summary_tokens, cancel, progress).await?,
+            None => None,
+        };
+        let text = match cached {
+            Some(text) => text,
+            None => {
+        let mut parts = compaction::parts(&self.history, budget);
+        // A long conversation is summarized part by part, then the partial summaries are summarized together.
+        if parts.len() > 1 {
+            let total = parts.len();
+            let mut notes = Vec::with_capacity(total);
+            for (index, part) in parts.iter().enumerate() {
+                progress(&format!("Summarizing part {} of {total}...", index + 1), false);
+                let text = self.summary_of(&provider, part, PART_SUMMARY_TOKENS, cancel, progress).await?;
+                notes.push(format!("[summary of part {} of {total}]\n{text}", index + 1));
+            }
+            progress("Joining the summaries...", false);
+            parts = vec![notes.join("\n\n")];
+        }
+        let source = parts.pop().unwrap_or_default();
+        self.summary_of(&provider, &source, summary_tokens, cancel, progress).await?
+            }
+        };
+        let replaced = vec![json!({ "role": "user", "content": compaction::replacement(&text, &self.history, &self.executor.todos(), budget) })];
+        let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
+        if total(&replaced) >= total(&self.history) {
+            return Ok(None);
+        }
+        self.history = replaced;
+        self.call_counts.clear();
+        self.publish_history();
+        Ok(Some(text))
+    }
+
+    /// The conversation as last sent plus one instruction; nothing in it changes until the summary is here. None when
+    /// it no longer fits the window or the reply is no summary: it is then summarized part by part.
+    async fn summary_in_place(&self, provider: &crate::settings::ProviderConfig, (system, tools): (String, Vec<Value>), window: u64, summary_tokens: u64, cancel: &CancellationToken, progress: &mut (dyn FnMut(&str, bool) + Send)) -> Result<Option<String>, String> {
+        // Room also for a model that thinks first.
+        let room = (summary_tokens * 2).min(output_token_budget(window));
+        let ask = format!("<system-reminder>Stop working on the task for now and call no tool. {}</system-reminder>", compaction::instruction("above", summary_tokens));
+        let scale = self.live.lock().unwrap_or_else(|e| e.into_inner()).scale.unwrap_or(1.0);
+        let used = (self.history.iter().map(message_tokens).sum::<u64>() + estimate_tokens(&system) + estimate_tokens(&Value::Array(tools.clone()).to_string()) + estimate_tokens(&ask)) as f64 * scale;
+        if used as u64 + room > window {
+            return Ok(None);
+        }
+        let mut messages = vec![json!({ "role": "system", "content": system })];
+        messages.extend(self.history.iter().cloned());
+        messages.push(json!({ "role": "user", "content": ask }));
+        prepare_images(&mut messages, crate::settings::model_accepts_images(&self.settings));
+        let request = ChatRequest {
+            messages,
+            tools,
+            temperature: self.settings["temperature"].as_f64(),
+            max_tokens: Some(room),
+            reasoning: self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string),
+        };
         let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
-        let redactor = self.redactor(&provider);
+        let redactor = self.redactor(provider);
+        let stream = self.settings["streamResponses"] != json!(false);
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+        let mut show = |delta: Delta| match delta {
+            Delta::Content(text) | Delta::Reasoning(text) if last_emit.elapsed() >= Duration::from_millis(40) => {
+                last_emit = Instant::now();
+                progress(&text, true);
+            }
+            _ => {}
+        };
+        match complete_masked(redactor.as_deref(), &self.client, provider, &request, stream, idle, cancel, &mut show).await {
+            Ok(done) if done.tool_calls.is_empty() && !matches!(done.stop_reason.as_str(), "length" | "max_tokens") && done.content.trim().len() >= 400 => {
+                let text = done.content.trim().to_string();
+                progress(&text, false);
+                Ok(Some(text))
+            }
+            Err(ProviderError::Cancelled) => Err("stopped.".into()),
+            _ => Ok(None),
+        }
+    }
+
+    /// The model's summary of one piece of the conversation.
+    async fn summary_of(&self, provider: &crate::settings::ProviderConfig, source: &str, summary_tokens: u64, cancel: &CancellationToken, progress: &mut (dyn FnMut(&str, bool) + Send)) -> Result<String, String> {
+        let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
+        let redactor = self.redactor(provider);
         // Streamed like the replies: a long summary then does not run into the idle timeout.
         let stream = self.settings["streamResponses"] != json!(false);
         let mut failure = String::new();
         // One retry with twice the room: a busy server or a cut-off answer should not end it.
         for attempt in 1..=2u64 {
-            let request = compaction::request(&source, (summary_tokens * attempt).min(32_000));
-            match complete_masked(redactor.as_deref(), &self.client, &provider, &request, stream, idle, cancel, &mut |_| {}).await {
+            let request = compaction::request(source, (summary_tokens * attempt).min(32_000));
+            // Shown while it is written, like a reply, so a slow model is seen working.
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut show = |delta: Delta| match delta {
+                Delta::Content(text) | Delta::Reasoning(text) if last_emit.elapsed() >= Duration::from_millis(40) => {
+                    last_emit = Instant::now();
+                    progress(&text, true);
+                }
+                _ => {}
+            };
+            match complete_masked(redactor.as_deref(), &self.client, provider, &request, stream, idle, cancel, &mut show).await {
                 Ok(done) => {
                     let text = done.content.trim();
                     if matches!(done.stop_reason.as_str(), "length" | "max_tokens") {
@@ -344,15 +451,8 @@ impl Agent {
                     } else if text.is_empty() || (source.len() > 6000 && text.len() < 400) {
                         failure = "the model's summary was too short to replace the conversation.".into();
                     } else {
-                        let replaced = vec![json!({ "role": "user", "content": compaction::replacement(text, &self.history, &self.executor.todos(), budget) })];
-                        let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
-                        if total(&replaced) >= total(&self.history) {
-                            return Ok(None);
-                        }
-                        self.history = replaced;
-                        self.call_counts.clear();
-                        self.publish_history();
-                        return Ok(Some(text.to_string()));
+                        progress(text, false);
+                        return Ok(text.to_string());
                     }
                 }
                 Err(ProviderError::Cancelled) => return Err("stopped.".into()),
@@ -494,6 +594,8 @@ impl Agent {
 
         let mut step = 0usize;
         let (mut overflow_rounds, mut squeeze) = (0u32, 1.0f64);
+        let mut unreadable_replies = 0u32;
+        let mut summary_failed = false;
         loop {
             if cancel.is_cancelled() {
                 return Self::stopped(host);
@@ -534,6 +636,27 @@ impl Agent {
             let drop_tools = forcing && overflow_rounds > 0;
             let tool_tokens = if drop_tools { 0 } else { estimate_tokens(&Value::Array(tools.clone()).to_string()) };
             let allowance = ((window as f64 * threshold) as u64).saturating_sub(estimate_tokens(&system) + tool_tokens + output_budget);
+            // A full window is summarized before the request: some servers (Ollama) cut a too-long request without
+            // saying so, and would never refuse it.
+            if overflow_rounds == 0 && !summary_failed && compaction_enabled(&self.settings) && self.history.len() > 1 {
+                let scale = self.live.lock().unwrap_or_else(|e| e.into_inner()).scale.unwrap_or(1.0);
+                let used = (self.history.iter().map(message_tokens).sum::<u64>() + estimate_tokens(&system) + tool_tokens) as f64 * scale;
+                if used > window as f64 * threshold {
+                    host.thinking("The context is filling up: summarizing the conversation (this can take a while on slow models)...", false);
+                    let prefix = Some((system.clone(), tools.clone()));
+                    match self.summarize_with(prefix, cancel, &mut |text, streaming| host.thinking(text, streaming)).await {
+                        Ok(Some(_)) => {
+                            host.thinking("Conversation compacted.", false);
+                            host.context_dirty();
+                        }
+                        Ok(None) => summary_failed = true,
+                        Err(error) => {
+                            summary_failed = true;
+                            host.thinking(&format!("The conversation could not be summarized: {error}"), false);
+                        }
+                    }
+                }
+            }
             // Compaction rewrites messages already sent to the model, which invalidates its prefix cache: it runs only
             // when the server refused the request as too long (overflow), never on a round that fits.
             if overflow_rounds > 0 && compaction_enabled(&self.settings) {
@@ -591,6 +714,15 @@ impl Agent {
                     squeeze *= ratio;
                     let overflow_limit = max_overflow_rounds(&self.settings);
                     host.thinking(&format!("The conversation does not fit the model's context window{}. Compacting it and trying again ({overflow_rounds}/{overflow_limit}).", match (used, limit) { (Some(u), Some(l)) => format!(" ({u} tokens, the window is {l})"), _ => String::new() }), false);
+                    step = step.saturating_sub(1);
+                    continue;
+                }
+                // Asking again with the same request mostly fails the same way: the model is told to write less at once.
+                Err(error) if unreadable_output(&error) && unreadable_replies < MAX_UNREADABLE_REPLIES => {
+                    unreadable_replies += 1;
+                    host.tool_progress(None);
+                    host.thinking(&format!("The server could not read the model's reply. Asking for smaller steps ({unreadable_replies}/{MAX_UNREADABLE_REPLIES})."), false);
+                    self.history.push(json!({ "role": "user", "content": format!("<system-reminder>Your last reply was rejected: the model server could not read it, most likely a tool call that was too long or badly formed. Nothing from it was run. Make one tool call at a time with well-formed arguments. Write a large file in parts of at most {SMALL_PART_LINES} lines: write_file for the first part, then write_file with \"append\": true for the next ones.</system-reminder>") }));
                     step = step.saturating_sub(1);
                     continue;
                 }
@@ -864,7 +996,7 @@ impl Agent {
             }
             match result {
                 Ok(done) => return Ok(done),
-                Err(error) if error.retryable() && context_overflow(&error).is_none() && attempt < max_provider_retries(&self.settings) => {
+                Err(error) if error.retryable() && context_overflow(&error).is_none() && attempt < max_provider_retries(&self.settings) && !(unreadable_output(&error) && attempt >= 1) => {
                     attempt += 1;
                     let retry_limit = max_provider_retries(&self.settings);
                     host.thinking(&format!("The model server failed ({error}). Trying again ({attempt}/{retry_limit})..."), false);
@@ -1666,6 +1798,41 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_window_is_summarized_part_by_part_before_the_request() {
+        let note = "notes ".repeat(100);
+        let replies = (0..12).map(|_| text_reply(&note)).collect();
+        let (base, seen) = fake_server(replies).await;
+        let (mut agent, _) = agent_for(&base, "parts");
+        let mut settings = agent.settings.clone();
+        settings["maxContextK"] = json!(40);
+        agent.update_settings(settings);
+        for i in 0..40 {
+            agent.history.push(json!({ "role": if i % 2 == 0 { "user" } else { "assistant" }, "content": "line of code\n".repeat(300) }));
+        }
+        let host = Recorder::default();
+        run(&mut agent, &host, "go on", "agent").await;
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() >= 4, "parts, their join, then the request: {}", seen.len());
+        assert!(seen.iter().all(|r| r["messages"].to_string().len() < 80_000), "no request is as big as the history");
+        assert!(seen.last().unwrap()["messages"].to_string().contains("conversation is summarized below"));
+        assert!(host.lines().iter().any(|l| l.contains("Summarizing part 2 of")), "{:?}", host.lines());
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_fits_is_summarized_on_top_of_the_last_request() {
+        let summary = "what was done ".repeat(60);
+        let long = "a long answer ".repeat(600);
+        let (base, seen) = fake_server(vec![text_reply(&long), text_reply(&summary)]).await;
+        let (mut agent, _) = agent_for(&base, "cached-summary");
+        run(&mut agent, &Recorder::default(), "explain", "agent").await;
+        assert!(agent.summarize_history(&CancellationToken::new(), &mut |_, _| {}).await.unwrap().is_some());
+        let requests = seen.lock().unwrap().clone();
+        let (first, second) = (requests[0]["messages"].as_array().unwrap(), requests[1]["messages"].as_array().unwrap());
+        assert_eq!(&second[..first.len()], &first[..], "the start of the prompt is unchanged");
+        assert_eq!(requests[1]["tools"], requests[0]["tools"]);
+    }
+
+    #[tokio::test]
     async fn every_call_of_a_reply_gets_a_result_also_past_the_limit() {
         let calls: Vec<(String, Value)> = (0..18).map(|i| (format!("c{i}"), json!({ "file_path": format!("m{i}.txt") }))).collect();
         let reply = tool_reply(calls.iter().map(|(id, args)| (id.as_str(), "read_file", args.clone())).collect());
@@ -1698,7 +1865,7 @@ pub(crate) mod tests {
         let (base, _) = fake_server(vec![text_reply("done"), text_reply(&summary)]).await;
         let (mut agent, _) = agent_for(&base, "summary");
         run(&mut agent, &Recorder::default(), &format!("remember {}", "the long notes ".repeat(600)), "agent").await;
-        let written = agent.summarize_history(&CancellationToken::new()).await.unwrap().unwrap();
+        let written = agent.summarize_history(&CancellationToken::new(), &mut |_, _| {}).await.unwrap().unwrap();
         assert!(written.starts_with("1. Primary request"));
         assert_eq!(agent.history().len(), 1);
         let content = agent.history()[0]["content"].as_str().unwrap();
@@ -1707,12 +1874,25 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn compress_context_leaves_the_history_when_no_usable_summary_comes() {
-        let (base, _) = fake_server(vec![text_reply("done"), text_reply(""), text_reply("")]).await;
+        let (base, _) = fake_server(vec![text_reply("done"), text_reply(""), text_reply(""), text_reply("")]).await;
         let (mut agent, _) = agent_for(&base, "summary-failed");
         run(&mut agent, &Recorder::default(), "go", "agent").await;
         let before = agent.history().to_vec();
-        assert!(agent.summarize_history(&CancellationToken::new()).await.is_err());
+        assert!(agent.summarize_history(&CancellationToken::new(), &mut |_, _| {}).await.is_err());
         assert_eq!(agent.history(), &before[..]);
+    }
+
+    #[tokio::test]
+    async fn a_reply_the_server_cannot_read_is_asked_again_in_smaller_steps() {
+        let broken = (500, "{\"error\":{\"message\":\"The model produced output that does not match the expected peg-native format\"}}".to_string());
+        let (base, seen) = fake_server(vec![broken.clone(), broken, text_reply("back")]).await;
+        let (mut agent, _) = agent_for(&base, "unreadable");
+        let host = Recorder::default();
+        run(&mut agent, &host, "write it", "agent").await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "one plain retry, then the request with the note");
+        assert!(seen[2]["messages"].to_string().contains("in parts of at most"));
+        assert!(host.lines().contains(&"message:back".to_string()));
     }
 
     #[tokio::test]
