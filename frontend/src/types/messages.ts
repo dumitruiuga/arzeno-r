@@ -40,6 +40,8 @@ export interface Conversation {
   draftAttachments?: PromptAttachment[];
   activity?: Array<{ tool: string; content: string }>;
   events?: ConversationEvent[];
+  /** The next-prompt suggestions, kept for a page that reloads. They hold while `after` is still the last message. */
+  suggestions?: { after: string; items: string[] };
 }
 
 export type ConversationEvent =
@@ -81,7 +83,7 @@ export type ExtensionMessage =
   | { type: 'settings'; settings: AppSettings }
   | { type: 'update-info'; info: UpdateInfo }
   | { type: 'provider-models'; providerId: string; models: ProviderModel[]; error?: string }
-  | { type: 'conversation'; messages: ConversationMessage[]; events?: ConversationEvent[] }
+  | { type: 'conversation'; messages: ConversationMessage[]; events?: ConversationEvent[]; suggestions?: string[] }
   | { type: 'draft'; content: string; attachments: PromptAttachment[] }
   | { type: 'enhanced-prompt'; content: string }
   | { type: 'prompt-suggestion'; suggestions: string[] }

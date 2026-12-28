@@ -559,7 +559,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             const lastUser = [...(msg.messages || [])].reverse().find((message: any) => message.role === 'user');
             if (lastUser && String(lastUser.content) === pending.content) pendingSend.current = undefined;
           }
-          setPromptSuggestion([]);
+          setPromptSuggestion(Array.isArray(msg.suggestions) ? msg.suggestions.map(String).filter(Boolean).slice(0, 2) : []);
           setTimeline((msg.events || (msg.messages || []).map((message: any) => ({ type: 'message', role: message.role, content: message.content, references: message.references, metrics: message.metrics })))
             .map(sanitizeTimelineItem)
             .filter((item: any): item is TimelineItem => Boolean(item)));

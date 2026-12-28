@@ -125,6 +125,10 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}-{}", now_ms(), crate::server::auth::random_token(4).replace(['-', '_'], "").to_lowercase())
 }
 
+fn last_content(conversation: &Value) -> Value {
+    conversation["messages"].as_array().and_then(|m| m.last()).map(|m| m["content"].clone()).unwrap_or(Value::Null)
+}
+
 fn new_conversation() -> Value {
     json!({ "id": new_id("conversation"), "title": NEW_CONVERSATION, "messages": [], "updatedAt": now_ms(), "events": [] })
 }
@@ -598,7 +602,12 @@ impl Inner {
     fn conversation_message(&self) -> Value {
         let st = self.st.lock().unwrap();
         let conversation = st.conversations.iter().find(|c| c["id"] == st.active.as_str());
-        json!({ "type": "conversation", "messages": conversation.map(|c| c["messages"].clone()).unwrap_or(json!([])), "events": conversation.map(|c| c["events"].clone()).unwrap_or(json!([])) })
+        let mut message = json!({ "type": "conversation", "messages": conversation.map(|c| c["messages"].clone()).unwrap_or(json!([])), "events": conversation.map(|c| c["events"].clone()).unwrap_or(json!([])) });
+        // The suggestions come back with the conversation while what they followed is still its last message.
+        if let Some(c) = conversation.filter(|c| c["suggestions"]["after"].is_string() && c["suggestions"]["after"] == last_content(c)) {
+            message["suggestions"] = c["suggestions"]["items"].clone();
+        }
+        message
     }
 
     fn list_message(&self) -> Value {
@@ -987,6 +996,10 @@ impl Inner {
             let Some(next) = next else { return };
             let suggestions = next.ask(&suggestion).await;
             if !suggestions.is_empty() && !suggestion.is_cancelled() && me.active_id() == conversation {
+                if let Some(record) = me.st.lock().unwrap().conversations.iter_mut().find(|c| c["id"] == conversation.as_str()) {
+                    record["suggestions"] = json!({ "after": last_content(record), "items": suggestions });
+                }
+                me.persist();
                 me.emit(json!({ "type": "prompt-suggestion", "suggestions": suggestions }));
             }
         });
@@ -1916,6 +1929,11 @@ mod tests {
         let mut got = Vec::new();
         wait_for(&mut r.events, &mut got, |e| e["type"] == "prompt-suggestion").await;
         assert_eq!(got.last().unwrap()["suggestions"], json!(["run the tests"]));
+        // A reloaded page gets them again, with the conversation.
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx2).await;
+        let again = drain(&mut rx2).await;
+        assert_eq!(again.iter().find(|m| m["type"] == "conversation").unwrap()["suggestions"], json!(["run the tests"]));
     }
 
     #[tokio::test]
