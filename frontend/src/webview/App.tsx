@@ -427,6 +427,11 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             return [...withoutStaleThinking, { type: 'tool', tool: msg.tool, content: msg.content }];
           });
           break;
+        case 'guidance-added': {
+          const added = sanitizeTimelineItem(msg.message);
+          if (added) setTimeline((prev) => [...prev, added as TimelineItem]);
+          break;
+        }
         case 'prompt-suggestion':
           setPromptSuggestion(Array.isArray(msg.suggestions) ? msg.suggestions.map(String).filter(Boolean).slice(0, 2) : []);
           break;
@@ -699,8 +704,8 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
     setPromptSuggestion([]);
     setCompletionNotice(false);
     if (status !== 'idle' && status !== 'error') {
-      onMessage({ type: 'agent-guidance', content });
-      setTimeline((prev) => [...prev, { type: 'message', role: 'user', content: `Suggestion: ${content}`, references: attachments }]);
+      // The host sends it back to every page, this one included, so it is not added here.
+      onMessage({ type: 'agent-guidance', content, references: attachments });
       return;
     }
     setTimeline((prev) => [...prev, { type: 'message', role: 'user', content, references: attachments }]);

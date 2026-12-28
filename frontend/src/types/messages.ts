@@ -45,7 +45,7 @@ export interface Conversation {
 }
 
 export type ConversationEvent =
-  | { type: 'message'; role: ConversationMessage['role']; content: string; streaming?: boolean; references?: PromptAttachment[]; metrics?: GenerationMetrics }
+  | { type: 'message'; role: ConversationMessage['role']; content: string; streaming?: boolean; guidance?: boolean; references?: PromptAttachment[]; metrics?: GenerationMetrics }
   | { type: 'tool'; tool: string; content: string }
   | { type: 'file-change'; change: FileChange; decision?: 'kept' | 'skipped' | 'undone' };
 
@@ -87,6 +87,7 @@ export type ExtensionMessage =
   | { type: 'draft'; content: string; attachments: PromptAttachment[] }
   | { type: 'enhanced-prompt'; content: string }
   | { type: 'prompt-suggestion'; suggestions: string[] }
+  | { type: 'guidance-added'; message: ConversationEvent }
   | { type: 'conversation-list'; conversations: Array<Pick<Conversation, 'id' | 'title' | 'updatedAt'>>; activeId: string }
   | { type: 'conversation-work'; conversationId: string; messageIndex: number; active: boolean; startedAt?: number }
   | { type: 'attachments'; attachments: PromptAttachment[] }
@@ -118,7 +119,7 @@ export type WebviewMessage =
   | { type: 'user-message'; content: string; mode: ChatMode; attachments?: PromptAttachment[] }
   | { type: 'enhance-prompt'; content: string }
   | { type: 'draft-change'; content: string; attachments: PromptAttachment[] }
-  | { type: 'agent-guidance'; content: string }
+  | { type: 'agent-guidance'; content: string; references?: PromptAttachment[] }
   | { type: 'pick-files' }
   | { type: 'browser-pick' }
   | { type: 'browser-pick-cancel' }

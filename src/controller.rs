@@ -350,13 +350,7 @@ impl Controller {
             "draft-change" => {
                 inner.st.lock().unwrap().draft = (text(&message, "content"), message["attachments"].clone());
             }
-            "agent-guidance" => {
-                let note = text(&message, "content");
-                let active = inner.st.lock().unwrap().active.clone();
-                if !note.trim().is_empty() && inner.runs.lock().unwrap().contains_key(&active) {
-                    inner.guidance_for(&active).lock().unwrap().push(note);
-                }
-            }
+            "agent-guidance" => inner.add_guidance(&message),
             "new-conversation" => inner.new_conversation(),
             "select-conversation" => {
                 let id = text(&message, "id");
@@ -575,6 +569,39 @@ impl Inner {
 
     fn active_id(&self) -> String {
         self.st.lock().unwrap().active.clone()
+    }
+
+    /// A message written while the agent works: the model gets it at its next step, every page open on the project shows
+    /// it, and it stays in the conversation. When the run ended meanwhile it starts a new one, so it is not lost.
+    fn add_guidance(self: &Arc<Self>, message: &Value) {
+        let note = text(message, "content");
+        if note.trim().is_empty() {
+            return;
+        }
+        let active = self.active_id();
+        if !self.runs.lock().unwrap().contains_key(&active) {
+            let mode = self.st.lock().unwrap().mode.clone();
+            let mut request = message.clone();
+            request["mode"] = json!(mode);
+            request["attachments"] = message["references"].clone();
+            self.start_run(&request);
+            self.emit(self.conversation_message());
+            return;
+        }
+        self.guidance_for(&active).lock().unwrap().push(note.clone());
+        // Marked: it is not one of the conversation's messages, so fork and rewind do not count it.
+        let mut event = json!({ "type": "message", "role": "user", "content": format!("Suggestion: {note}"), "guidance": true });
+        if message["references"].as_array().is_some_and(|r| !r.is_empty()) {
+            event["references"] = message["references"].clone();
+        }
+        self.with_conversation(&active, |c| {
+            if let Some(events) = c["events"].as_array_mut() {
+                events.push(event.clone());
+                retain(events);
+            }
+        });
+        self.persist();
+        self.emit(json!({ "type": "guidance-added", "message": event }));
     }
 
     fn guidance_for(&self, conversation: &str) -> Arc<Mutex<Vec<String>>> {
@@ -1309,7 +1336,7 @@ impl Inner {
             let Some(source) = st.conversations.iter().find(|c| c["id"] == id.as_str()).cloned() else { return };
             let mut seen = 0;
             let events: Vec<Value> = source["events"].as_array().into_iter().flatten().filter(|e| {
-                if e["type"] == "message" && e["role"] != "thinking" {
+                if e["type"] == "message" && e["role"] != "thinking" && e["guidance"] != true {
                     seen += 1;
                 }
                 seen <= index + 1
@@ -1337,7 +1364,7 @@ impl Inner {
         let mut seen = 0;
         let mut cut = events.len();
         for (position, event) in events.iter().enumerate() {
-            if event["type"] == "message" && event["role"] != "thinking" {
+            if event["type"] == "message" && event["role"] != "thinking" && event["guidance"] != true {
                 if seen == index {
                     cut = position;
                     break;
@@ -2213,6 +2240,12 @@ mod tests {
         let mut got = Vec::new();
         wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
         assert!(seen.lock().unwrap()[1]["messages"].to_string().contains("use the fast path"));
+        // Every page is told, and a page opened later still shows it.
+        assert!(got.iter().any(|m| m["type"] == "guidance-added" && m["message"]["content"] == "Suggestion: use the fast path"), "{got:?}");
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx2).await;
+        let page = drain(&mut rx2).await.into_iter().find(|m| m["type"] == "conversation").unwrap();
+        assert!(page["events"].as_array().unwrap().iter().any(|e| e["guidance"] == true), "{page}");
     }
 
     #[test]
