@@ -259,12 +259,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_idle_browser_is_closed_and_its_page_comes_back() {
         let Some(other) = headless_session("idle") else { return };
-        let browser = BrowserSession::new(BrowserOptions { idle: Some(Duration::from_secs(3)), ..other.options.clone() });
+        let browser = BrowserSession::new(BrowserOptions { idle: Some(Duration::from_secs(10)), ..other.options.clone() });
         let site = test_site().await;
         assert!(run_action(&browser, &json!({ "action": "open", "url": format!("{site}/second") }), &[]).await.success);
         assert!(browser.view_state().0);
         let started = std::time::Instant::now();
-        while browser.view_state().0 && started.elapsed() < Duration::from_secs(30) {
+        while browser.view_state().0 && started.elapsed() < Duration::from_secs(60) {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         println!("closed after {:?}", started.elapsed());

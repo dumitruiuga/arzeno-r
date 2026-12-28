@@ -119,6 +119,13 @@ fn has_point(p: &Value) -> bool {
 
 /// Runs one action (or a batch of up to 25 steps, stopping at the first failure).
 pub async fn run_action(session: &Arc<BrowserSession>, parameters: &Value, reserved_ports: &[u16]) -> BrowserResult {
+    let result = perform(session, parameters, reserved_ports).await;
+    // The idle countdown starts when the action ends, however long it took.
+    session.touch();
+    result
+}
+
+async fn perform(session: &Arc<BrowserSession>, parameters: &Value, reserved_ports: &[u16]) -> BrowserResult {
     if parameters["action"] == "batch" {
         let steps = parameters["steps"].as_array().cloned().unwrap_or_default();
         if steps.is_empty() {

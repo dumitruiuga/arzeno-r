@@ -543,6 +543,8 @@ impl BrowserSession {
         }
         *slot = Some(connection.clone());
         drop(slot);
+        // Counted from here: starting the browser can take a while.
+        self.touch();
         self.close_when_idle(connection.clone());
         let last = self.state.lock().unwrap_or_else(|e| e.into_inner()).tabs.last().map(|t| t.target_id.clone());
         match last {
