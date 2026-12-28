@@ -891,6 +891,9 @@ impl Agent {
                 );
             }
             let has_calls = assistant["tool_calls"].is_array();
+            if has_calls {
+                self.rereads.track_text(&completion.content);
+            }
             if has_calls || !completion.content.is_empty() {
                 self.history.push(assistant);
             }
@@ -1081,7 +1084,7 @@ impl Agent {
             }
             if !self.rereads.forced_answer.is_empty() && forced_answer.is_empty() {
                 forced_answer = self.rereads.forced_answer.clone();
-                host.thinking("The model keeps re-reading files it already read; asking it to answer with what it has gathered.", false);
+                host.thinking("The model is going in circles; asking it to answer with what it has gathered.", false);
             }
             if let Some(next) = mode_switch {
                 mode = next;

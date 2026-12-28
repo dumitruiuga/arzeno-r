@@ -235,6 +235,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/projects/{name}/git/commit", post(git_commit))
         .route("/api/projects/{name}/git/suggest", post(git_suggest))
         .route("/api/projects/{name}/git/identity", post(git_identity))
+        .route("/api/projects/{name}/git/branches", get(git_branches))
+        .route("/api/projects/{name}/git/log", get(git_log))
         .route("/api/projects/{name}/git/{action}", post(git_action))
         .route("/api/git-credentials", get(list_credentials).post(save_credential))
         .route("/api/git-credentials/{host}", delete(remove_credential))
@@ -758,6 +760,16 @@ async fn git_committed(State(state): State<ServerState>, Path(name): Path<String
     Ok(json_response(StatusCode::OK, json!({ "content": state.git.committed_content(&folder, &query.path).await? })))
 }
 
+async fn git_branches(State(state): State<ServerState>, Path(name): Path<String>) -> Result<Response, ApiError> {
+    let folder = project_folder(&state, &name)?;
+    Ok(json_response(StatusCode::OK, state.git.branches(&folder).await?))
+}
+
+async fn git_log(State(state): State<ServerState>, Path(name): Path<String>) -> Result<Response, ApiError> {
+    let folder = project_folder(&state, &name)?;
+    Ok(json_response(StatusCode::OK, state.git.log(&folder).await?))
+}
+
 async fn git_commit(State(state): State<ServerState>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let folder = project_folder(&state, &name)?;
     let body = json_body(&headers, &body)?;
@@ -786,6 +798,16 @@ async fn git_action(State(state): State<ServerState>, Path((name, action)): Path
         "push" => state.git.push(&folder).await?,
         "fetch" => state.git.fetch(&folder).await?,
         "init" => state.git.init(&folder).await?,
+        "abort" => state.git.abort_operation(&folder).await?,
+        "continue" => state.git.continue_operation(&folder, &text(&options, "message")).await?,
+        "skip" => state.git.skip(&folder).await?,
+        "resolve" => state.git.resolve(&folder, &text(&options, "path"), &text(&options, "side")).await?,
+        "discard" => state.git.discard(&folder, &string_list(&options, "paths").unwrap_or_default()).await?,
+        "switch" => state.git.switch_branch(&folder, &text(&options, "name"), options.get("create") == Some(&Value::Bool(true))).await?,
+        "stash" => state.git.stash(&folder).await?,
+        "stash-pop" => state.git.stash_pop(&folder).await?,
+        "undo-commit" => state.git.undo_commit(&folder).await?,
+        "unlock" => state.git.unlock(&folder).await?,
         _ => return Err(ApiError::new(404, "Not found.")),
     };
     eprintln!("server: git {action} in {name}");

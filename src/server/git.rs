@@ -98,6 +98,7 @@ impl GitService {
             .env("USERPROFILE", &self.home)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "echo")
+            .env("GIT_EDITOR", "true")
             .env("LC_ALL", "C")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
@@ -147,11 +148,219 @@ impl GitService {
             return Err(GitError::new(400, if message.is_empty() { "git status failed.".into() } else { message }));
         }
         let parsed = parse_status(&result.stdout);
+        let operation = self.operation(folder).await?;
+        let stashes = self.quick(folder, &["stash", "list"]).await?.stdout.lines().filter(|l| !l.is_empty()).count();
         let identity = self.identity(folder).await?;
         Ok(json!({
             "repo": true, "branch": parsed.branch, "upstream": parsed.upstream, "ahead": parsed.ahead, "behind": parsed.behind,
-            "files": parsed.files, "identity": identity, "merging": self.is_merging(folder).await?
+            "files": parsed.files, "identity": identity, "merging": operation == Some("merge"), "operation": operation, "stashes": stashes
         }))
+    }
+
+    async fn git_directory(&self, folder: &Path) -> Result<PathBuf, GitError> {
+        Ok(folder.join(self.must(folder, &["rev-parse", "--git-dir"], Duration::from_secs(60)).await?.trim()))
+    }
+
+    /// What git is in the middle of: it must be continued or cancelled before the branch can move again.
+    pub async fn operation(&self, folder: &Path) -> Result<Option<&'static str>, GitError> {
+        let directory = self.git_directory(folder).await?;
+        let has = |name: &str| directory.join(name).exists();
+        // A rebase first: while it replays a commit it may leave the other markers too.
+        Ok(if has("rebase-merge") || has("rebase-apply") {
+            Some("rebase")
+        } else if has("MERGE_HEAD") {
+            Some("merge")
+        } else if has("CHERRY_PICK_HEAD") {
+            Some("cherry-pick")
+        } else if has("REVERT_HEAD") {
+            Some("revert")
+        } else {
+            None
+        })
+    }
+
+    async fn unmerged(&self, folder: &Path) -> Result<Vec<String>, GitError> {
+        let result = self.quick(folder, &["diff", "--name-only", "--diff-filter=U", "-z"]).await?;
+        Ok(result.stdout.split('\0').filter(|f| !f.is_empty()).map(str::to_string).collect())
+    }
+
+    /// Settles one conflicted file: `mine` or `incoming` takes that side whole (also when that side deleted the file),
+    /// `edited` takes it as it is now, once no conflict markers are left in it.
+    pub async fn resolve(&self, folder: &Path, relative: &str, side: &str) -> Result<String, GitError> {
+        let target = checked_path(folder, relative)?;
+        let wait = Duration::from_secs(60);
+        if !self.unmerged(folder).await?.contains(&target) {
+            return Err(GitError::new(400, format!("{target} has no conflict.")));
+        }
+        if side == "edited" {
+            if std::fs::read_to_string(folder.join(&target)).is_ok_and(|c| has_conflict_markers(&c)) {
+                return Err(GitError::new(409, format!("{target} still has <<<<<<<, ======= or >>>>>>> lines.")));
+            }
+            self.must(folder, &["--literal-pathspecs", "add", "--all", "--", &target], wait).await?;
+            return Ok(format!("{target} marked as resolved."));
+        }
+        if side != "mine" && side != "incoming" {
+            return Err(GitError::new(400, "Choose which version to keep."));
+        }
+        // During a rebase git's "ours" is the branch being rebased onto, so your own change is "theirs". The same when
+        // stashed changes are brought back (conflicts with no operation): yours are the stashed ones.
+        let operation = self.operation(folder).await?;
+        let ours = (side == "mine") != matches!(operation, Some("rebase") | None);
+        let stages = self.must(folder, &["--literal-pathspecs", "ls-files", "-u", "--", &target], wait).await?;
+        let wanted = if ours { "2" } else { "3" };
+        if stages.lines().any(|line| line.split_whitespace().nth(2) == Some(wanted)) {
+            self.must(folder, &["--literal-pathspecs", "checkout", if ours { "--ours" } else { "--theirs" }, "--", &target], wait).await?;
+            self.must(folder, &["--literal-pathspecs", "add", "--", &target], wait).await?;
+            return Ok(format!("{target}: kept {} version.", if side == "mine" { "your" } else { "the incoming" }));
+        }
+        self.must(folder, &["--literal-pathspecs", "rm", "-f", "-q", "--", &target], wait).await?;
+        Ok(format!("{target} removed: {} side had deleted it.", if side == "mine" { "your" } else { "the incoming" }))
+    }
+
+    /// Finishes the step git stopped at, once every conflict is settled.
+    pub async fn continue_operation(&self, folder: &Path, message: &str) -> Result<String, GitError> {
+        let Some(operation) = self.operation(folder).await? else {
+            return Err(GitError::new(400, "There is nothing to continue."));
+        };
+        if operation == "merge" {
+            return self.finish_merge(folder, message.trim()).await;
+        }
+        self.settle_all(folder).await?;
+        self.must(folder, &[operation, "--continue"], Duration::from_secs(180)).await
+    }
+
+    /// Cancels what git is in the middle of; the branch goes back to where it was.
+    pub async fn abort_operation(&self, folder: &Path) -> Result<String, GitError> {
+        let Some(operation) = self.operation(folder).await? else {
+            return Err(GitError::new(400, "There is nothing to cancel."));
+        };
+        self.must(folder, &[operation, "--abort"], Duration::from_secs(60)).await?;
+        Ok(format!("The {operation} was cancelled."))
+    }
+
+    /// Leaves out the commit the rebase (or cherry-pick, revert) stopped at.
+    pub async fn skip(&self, folder: &Path) -> Result<String, GitError> {
+        match self.operation(folder).await? {
+            Some(operation) if operation != "merge" => self.must(folder, &[operation, "--skip"], Duration::from_secs(180)).await,
+            _ => Err(GitError::new(400, "There is no commit to skip.")),
+        }
+    }
+
+    /// Refuses while a conflicted file still has markers, so a conflict is never committed by accident; then adds all.
+    async fn settle_all(&self, folder: &Path) -> Result<(), GitError> {
+        let unresolved: Vec<String> = self.unmerged(folder).await?.into_iter()
+            .filter(|file| std::fs::read_to_string(folder.join(file)).is_ok_and(|c| has_conflict_markers(&c)))
+            .collect();
+        if !unresolved.is_empty() {
+            return Err(GitError::new(409, format!("Fix the conflicts first (look for <<<<<<<, ======= and >>>>>>> lines) in:\n{}", unresolved.join("\n"))));
+        }
+        self.must(folder, &["add", "-u"], Duration::from_secs(60)).await?;
+        Ok(())
+    }
+
+    /// Throws away the changes of the given files: back to the last commit, or deleted when they are new.
+    pub async fn discard(&self, folder: &Path, paths: &[String]) -> Result<String, GitError> {
+        if paths.is_empty() {
+            return Err(GitError::new(400, "Choose a file."));
+        }
+        let wait = Duration::from_secs(60);
+        let targets: Vec<String> = paths.iter().map(|p| checked_path(folder, p)).collect::<Result<_, _>>()?;
+        for target in &targets {
+            if self.quick(folder, &["cat-file", "-e", &format!("HEAD:{target}")]).await?.ok() {
+                self.must(folder, &["--literal-pathspecs", "checkout", "-q", "HEAD", "--", target], wait).await?;
+            } else {
+                self.must(folder, &["--literal-pathspecs", "rm", "-r", "-f", "-q", "--cached", "--ignore-unmatch", "--", target], wait).await?;
+                if let Err(e) = std::fs::remove_file(folder.join(target)) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(GitError::new(400, format!("{target} could not be deleted: {e}")));
+                    }
+                }
+            }
+        }
+        Ok(format!("Changes discarded in {}.", targets.join(", ")))
+    }
+
+    pub async fn branches(&self, folder: &Path) -> Result<Value, GitError> {
+        let lines = |text: &str| text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<_>>();
+        let local = lines(&self.quick(folder, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]).await?.stdout);
+        // Only the remote branches with no local one yet; switching to one creates it.
+        let mut remote: Vec<String> = Vec::new();
+        for name in lines(&self.quick(folder, &["for-each-ref", "--format=%(refname:short)", "refs/remotes"]).await?.stdout) {
+            if let Some((_, short)) = name.split_once('/') {
+                let short = short.to_string();
+                if short != "HEAD" && !local.contains(&short) && !remote.contains(&short) {
+                    remote.push(short);
+                }
+            }
+        }
+        Ok(json!({ "local": local, "remote": remote }))
+    }
+
+    pub async fn switch_branch(&self, folder: &Path, name: &str, create: bool) -> Result<String, GitError> {
+        let branch = name.trim();
+        if branch.is_empty() || branch.starts_with('-') || !self.quick(folder, &["check-ref-format", "--branch", branch]).await?.ok() {
+            return Err(GitError::new(400, "That is not a valid branch name."));
+        }
+        let args: &[&str] = if create { &["switch", "-c", branch] } else { &["switch", branch] };
+        self.must(folder, args, Duration::from_secs(60)).await?;
+        Ok(if create { format!("Created {branch} and switched to it.") } else { format!("Switched to {branch}.") })
+    }
+
+    /// Sets every change aside (new files too), for a pull or a branch switch that would overwrite them.
+    pub async fn stash(&self, folder: &Path) -> Result<String, GitError> {
+        self.must(folder, &["stash", "push", "--include-untracked"], Duration::from_secs(60)).await
+    }
+
+    pub async fn stash_pop(&self, folder: &Path) -> Result<String, GitError> {
+        let result = self.quick(folder, &["stash", "pop"]).await?;
+        if result.ok() {
+            return Ok("The changes you set aside are back.".into());
+        }
+        if !self.unmerged(folder).await?.is_empty() {
+            return Err(GitError::new(409, "The changes are back, but some conflict with the current files: settle them below. The stash is kept until you drop it."));
+        }
+        let message = clean_message(&if result.stderr.is_empty() { result.stdout.clone() } else { result.stderr.clone() });
+        Err(GitError::new(400, if message.is_empty() { "git stash pop failed.".into() } else { message }))
+    }
+
+    pub async fn log(&self, folder: &Path) -> Result<Value, GitError> {
+        let result = self.quick(folder, &["log", "-n", "20", "--pretty=format:%h%x1f%an%x1f%ar%x1f%s"]).await?;
+        let commits: Vec<Value> = if result.ok() {
+            result.stdout.lines().filter(|l| !l.is_empty()).map(|line| {
+                let mut parts = line.split('\u{1f}');
+                let mut next = || parts.next().unwrap_or("").to_string();
+                json!({ "hash": next(), "author": next(), "when": next(), "subject": next() })
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(json!({ "commits": commits }))
+    }
+
+    /// Takes back the last commit that was not pushed yet; its changes stay in the files.
+    pub async fn undo_commit(&self, folder: &Path) -> Result<String, GitError> {
+        if self.operation(folder).await?.is_some() {
+            return Err(GitError::new(409, "Finish or cancel what git is doing first."));
+        }
+        let ahead = self.quick(folder, &["rev-list", "--count", "@{u}..HEAD"]).await?;
+        if ahead.ok() && ahead.stdout.trim() == "0" {
+            return Err(GitError::new(409, "The last commit is already on the remote."));
+        }
+        if !self.quick(folder, &["rev-parse", "-q", "--verify", "HEAD~1"]).await?.ok() {
+            return Err(GitError::new(400, "This is the first commit; it cannot be taken back."));
+        }
+        self.must(folder, &["reset", "--soft", "HEAD~1"], Duration::from_secs(60)).await?;
+        Ok("The last commit was taken back; its changes are still in your files.".into())
+    }
+
+    /// Removes the index lock a killed git left behind.
+    pub async fn unlock(&self, folder: &Path) -> Result<String, GitError> {
+        let lock = self.git_directory(folder).await?.join("index.lock");
+        if !lock.exists() {
+            return Ok("There is no lock file.".into());
+        }
+        std::fs::remove_file(&lock).map_err(|e| GitError::new(400, format!("The lock file could not be removed: {e}")))?;
+        Ok("The lock file was removed.".into())
     }
 
     /// True while a merge is waiting to be finished (conflicts to fix, then a commit).
@@ -169,9 +378,9 @@ impl GitService {
     /// Commits the given paths (or every change), adding new files.
     pub async fn commit(&self, folder: &Path, message: &str, paths: Option<&[String]>) -> Result<String, GitError> {
         let text = message.trim();
-        let merging = self.is_merging(folder).await?;
-        // A merge in progress has its own message ready, so an empty one is fine then.
-        if text.is_empty() && !merging {
+        let in_progress = self.operation(folder).await?.is_some();
+        // A merge or rebase in progress has its own message ready, so an empty one is fine then.
+        if text.is_empty() && !in_progress {
             return Err(GitError::new(400, "Write a commit message."));
         }
         if text.len() > 10_000 {
@@ -182,8 +391,8 @@ impl GitService {
             return Err(GitError::new(400, "Set the Git author name and email first."));
         }
         let wait = Duration::from_secs(60);
-        if merging {
-            return self.finish_merge(folder, text).await;
+        if in_progress {
+            return self.continue_operation(folder, text).await;
         }
         match paths {
             Some(paths) if !paths.is_empty() => {
@@ -204,20 +413,8 @@ impl GitService {
 
     /// Completes a merge once none of the conflicted files still has conflict markers (never commits a conflict).
     async fn finish_merge(&self, folder: &Path, message: &str) -> Result<String, GitError> {
-        let unmerged = self.quick(folder, &["diff", "--name-only", "--diff-filter=U"]).await?.stdout;
-        let mut unresolved = Vec::new();
-        for file in unmerged.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if let Ok(content) = std::fs::read_to_string(folder.join(file)) {
-                if has_conflict_markers(&content) {
-                    unresolved.push(file.to_string());
-                }
-            }
-        }
-        if !unresolved.is_empty() {
-            return Err(GitError::new(409, format!("Fix the conflicts first (look for <<<<<<<, ======= and >>>>>>> lines) in:\n{}", unresolved.join("\n"))));
-        }
+        self.settle_all(folder).await?;
         let wait = Duration::from_secs(60);
-        self.must(folder, &["add", "--all"], wait).await?;
         if message.is_empty() { self.must(folder, &["commit", "--no-edit"], wait).await } else { self.must(folder, &["commit", "-m", message], wait).await }
     }
 
@@ -241,7 +438,7 @@ impl GitService {
         if self.is_merging(folder).await? {
             let conflicted: Vec<String> = self.quick(folder, &["diff", "--name-only", "--diff-filter=U"]).await?.stdout.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
             return Err(GitError::new(409, format!(
-                "Merge stopped: the same lines were changed on both sides in {} file(s). They now contain conflict markers (<<<<<<<, =======, >>>>>>>): edit them by hand, then Commit to finish the merge, or Abort merge.\n{}",
+                "Merge stopped: the same lines were changed on both sides in {} file(s). They now contain conflict markers (<<<<<<<, =======, >>>>>>>). Settle each one in the list (keep a side, or edit the lines between <<<<<<< and >>>>>>>), then Finish merge, or Cancel.\n{}",
                 conflicted.len(), conflicted.join("\n")
             )));
         }
@@ -255,7 +452,7 @@ impl GitService {
     }
 
     /// Fast-forward by default (never a merge commit behind your back); `rebase` puts your commits on top, and a
-    /// conflict aborts the rebase so nothing is left half done.
+    /// conflict leaves the rebase open: settle the files, then continue, skip or cancel.
     pub async fn pull(&self, folder: &Path, rebase: bool) -> Result<String, GitError> {
         let wait = Duration::from_secs(180);
         if !rebase {
@@ -278,9 +475,12 @@ impl GitService {
         if result.ok() {
             return Ok(result.combined());
         }
-        let _ = self.quick(folder, &["rebase", "--abort"]).await;
-        if format!("{}{}", result.stdout, result.stderr).to_lowercase().contains("conflict") {
-            return Err(GitError::new(409, "Your commits conflict with the remote ones, so nothing was changed. Resolve it by hand (or ask the agent to rebase and fix the conflicts)."));
+        if self.operation(folder).await? == Some("rebase") {
+            let conflicted = self.unmerged(folder).await?;
+            return Err(GitError::new(409, format!(
+                "Rebase stopped: your commits and the remote ones changed the same lines in {} file(s). Settle each one in the list, then Continue, or Cancel.\n{}",
+                conflicted.len(), conflicted.join("\n")
+            )));
         }
         let message = clean_message(&if result.stderr.is_empty() { result.stdout.clone() } else { result.stderr.clone() });
         Err(GitError::new(409, if message.is_empty() { "git pull --rebase failed.".into() } else { message }))
@@ -733,7 +933,37 @@ mod tests {
         let unresolved = git.commit(&first, "", None).await.unwrap_err();
         assert_eq!(unresolved.status, 409, "a conflict is never committed by accident");
         git.abort_merge(&first).await.unwrap();
-        assert_eq!(std::fs::read_to_string(first.join("f.txt")).unwrap().replace("\r\n", "\n"), "mine\n");
+        let read = || std::fs::read_to_string(first.join("f.txt")).unwrap().replace("\r\n", "\n");
+        assert_eq!(read(), "mine\n");
+
+        // A conflicting rebase stays open; keeping my side and continuing finishes it.
+        assert_eq!(git.pull(&first, true).await.unwrap_err().status, 409);
+        assert_eq!(git.operation(&first).await.unwrap(), Some("rebase"));
+        assert_eq!(git.continue_operation(&first, "").await.unwrap_err().status, 409);
+        assert_eq!(git.resolve(&first, "f.txt", "edited").await.unwrap_err().status, 409);
+        git.resolve(&first, "f.txt", "mine").await.unwrap();
+        git.continue_operation(&first, "").await.unwrap();
+        assert_eq!((git.operation(&first).await.unwrap(), read()), (None, "mine\n".to_string()));
+
+        // Set aside, switch branch, bring back, discard, take back a commit.
+        std::fs::write(first.join("f.txt"), "draft\n").unwrap();
+        std::fs::write(first.join("new.txt"), "n\n").unwrap();
+        git.discard(&first, &["new.txt".to_string()]).await.unwrap();
+        assert!(!first.join("new.txt").exists());
+        git.stash(&first).await.unwrap();
+        assert_eq!(git.status(&first).await.unwrap()["stashes"], 1);
+        git.switch_branch(&first, "side", true).await.unwrap();
+        assert!(git.branches(&first).await.unwrap()["local"].as_array().unwrap().contains(&json!("side")));
+        git.stash_pop(&first).await.unwrap();
+        assert_eq!(read(), "draft\n");
+        git.discard(&first, &["f.txt".to_string()]).await.unwrap();
+        assert_eq!(read(), "mine\n");
+        assert_eq!(git.switch_branch(&first, "-x", false).await.unwrap_err().status, 400);
+        git.switch_branch(&first, "main", false).await.unwrap();
+        assert_eq!(git.log(&first).await.unwrap()["commits"][0]["subject"], "mine");
+        git.undo_commit(&first).await.unwrap();
+        assert_eq!(git.log(&first).await.unwrap()["commits"][0]["subject"], "theirs");
+        assert_eq!(read(), "mine\n");
     }
 
     #[tokio::test]

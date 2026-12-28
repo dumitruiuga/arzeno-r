@@ -203,14 +203,32 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
     }
   }, [project, applyFile, updateTab]);
 
-  const closeTab = (target: string) => {
-    const tab = tabsRef.current.find((item) => item.path === target);
-    if (tab?.dirty && !window.confirm(text('closeUnsaved', { name: baseName(target) }))) return;
-    editor.current?.close(target);
-    pendingContent.current.delete(target);
-    const remaining = tabsRef.current.filter((item) => item.path !== target);
+  /** Closes the given tabs; asks once when some of them have unsaved changes. */
+  const closeTabs = (targets: string[]) => {
+    const dirty = tabsRef.current.filter((item) => item.dirty && targets.includes(item.path));
+    if (dirty.length === 1 && !window.confirm(text('closeUnsaved', { name: baseName(dirty[0].path) }))) return;
+    if (dirty.length > 1 && !window.confirm(text('closeUnsavedMany', { count: dirty.length }))) return;
+    for (const target of targets) {
+      editor.current?.close(target);
+      pendingContent.current.delete(target);
+    }
+    const remaining = tabsRef.current.filter((item) => !targets.includes(item.path));
     setTabs(remaining);
-    if (activeRef.current === target) setActive(remaining[remaining.length - 1]?.path);
+    if (activeRef.current && targets.includes(activeRef.current)) setActive(remaining[remaining.length - 1]?.path);
+  };
+  const closeTab = (target: string) => closeTabs([target]);
+
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; path: string } | undefined>();
+  const tabMenuItems = (target: string) => {
+    const paths = tabs.map((tab) => tab.path);
+    const items: Array<[string, string[]]> = [
+      [text('close'), [target]],
+      [text('closeOthers'), paths.filter((item) => item !== target)],
+      [text('closeRight'), paths.slice(paths.indexOf(target) + 1)],
+      [text('closeSaved'), tabs.filter((tab) => !tab.dirty).map((tab) => tab.path)],
+      [text('closeAll'), paths]
+    ];
+    return items;
   };
 
   // ===== Saving and conflicts =====
@@ -314,6 +332,7 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
         if (tabsRef.current.some((tab) => tab.path === target)) void refreshFromDisk(target, deleted);
       }
     };
+    const onRewritten = () => { for (const tab of tabsRef.current) void refreshFromDisk(tab.path, false); };
     const onOpen = (event: Event) => {
       const { path: target, line } = (event as CustomEvent<FilesBusEvents['open-file']>).detail;
       void openFile(target, line);
@@ -321,10 +340,12 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
     };
     const onReveal = (event: Event) => void revealPath((event as CustomEvent<FilesBusEvents['reveal']>).detail.path);
     bus.addEventListener('fs-events', onFs);
+    bus.addEventListener('files-changed', onRewritten);
     bus.addEventListener('open-file', onOpen);
     bus.addEventListener('reveal', onReveal);
     return () => {
       bus.removeEventListener('fs-events', onFs);
+      bus.removeEventListener('files-changed', onRewritten);
       bus.removeEventListener('open-file', onOpen);
       bus.removeEventListener('reveal', onReveal);
     };
@@ -472,13 +493,19 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
     <section className="fx-editor">
       <div className="fx-tabs">
         {narrow && <button className="btn btn-small btn-quiet fx-tree-toggle" onClick={() => setTreeOpen(!treeOpen)}>☰ {text('showFiles')}</button>}
-        {tabs.map((tab) => <div key={tab.path} className={`fx-tab${tab.path === active ? ' fx-tab-active' : ''}`} title={tab.path} onClick={() => setActive(tab.path)} onAuxClick={(event) => { if (event.button === 1) closeTab(tab.path); }}>
+        {tabs.map((tab) => <div key={tab.path} className={`fx-tab${tab.path === active ? ' fx-tab-active' : ''}`} title={tab.path} onClick={() => setActive(tab.path)} onContextMenu={(event) => { event.preventDefault(); setTabMenu({ x: event.clientX, y: event.clientY, path: tab.path }); }} onAuxClick={(event) => { if (event.button === 1) closeTab(tab.path); }}>
           {icon && <img className="fx-icon" src={icon(baseName(tab.path), 'file')} alt="" draggable={false} />}
           <span className="fx-tab-name">{baseName(tab.path)}</span>
           {tab.dirty ? <span className="fx-dot" title={text('modified')} /> : null}
           <button className="fx-tab-close" onClick={(event) => { event.stopPropagation(); closeTab(tab.path); }} aria-label={text('close')}>×</button>
         </div>)}
       </div>
+      {tabMenu && <div className="fx-menu-backdrop" onClick={() => setTabMenu(undefined)} onContextMenu={(event) => { event.preventDefault(); setTabMenu(undefined); }} onKeyDown={(event) => { if (event.key === 'Escape') setTabMenu(undefined); }}>
+        <div className="aw-menu fx-tab-menu" role="menu" style={{ left: Math.min(tabMenu.x, window.innerWidth - 230), top: tabMenu.y }}>
+          {tabMenuItems(tabMenu.path).map(([label, targets], index) => <button key={label} role="menuitem" autoFocus={index === 0} disabled={targets.length === 0} onClick={() => closeTabs(targets)}>{label}</button>)}
+          {navigator.clipboard && <button role="menuitem" onClick={() => void navigator.clipboard.writeText(tabMenu.path)}>{text('copyPath')}</button>}
+        </div>
+      </div>}
       {error && <p className="aw-error fx-banner" onClick={() => setError('')}>{error}</p>}
       {current && <div className="fx-status">
         <span className="fx-path">{current.path}</span>

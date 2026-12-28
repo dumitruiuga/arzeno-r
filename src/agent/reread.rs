@@ -13,6 +13,8 @@ pub struct RereadGuard {
     /// Line ranges of each file read since its last edit.
     reads: HashMap<String, Vec<(u64, u64)>>,
     repeated: u32,
+    last_text: String,
+    same_text: u32,
     /// Set once the re-reads pass the limit: the reason to give for ending the run with an answer.
     pub forced_answer: String,
 }
@@ -21,6 +23,20 @@ impl RereadGuard {
     /// Start of a request.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// A model that writes the same sentences before every tool call is going round in circles, whatever it calls.
+    pub fn track_text(&mut self, text: &str) {
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Short lead-ins ("Now the next file:") repeat naturally.
+        if normalized.chars().count() < 80 {
+            return;
+        }
+        self.same_text = if normalized == self.last_text { self.same_text + 1 } else { 1 };
+        self.last_text = normalized;
+        if self.same_text >= 4 {
+            self.forced_answer = "You wrote the same text four times in a row.".into();
+        }
     }
 
     pub fn track(&mut self, call: &ToolCall, success: bool, resolve: impl Fn(&str) -> Result<PathBuf, String>) {
@@ -58,6 +74,19 @@ mod tests {
 
     fn call(name: &str, parameters: Value) -> ToolCall {
         ToolCall { id: "c".into(), name: name.into(), parameters, invalid_arguments: false, raw_arguments: None }
+    }
+
+    #[test]
+    fn the_same_text_again_and_again_counts() {
+        let mut guard = RereadGuard::default();
+        let text = "The exception is at the same address again, so I check the page tables once more in main.rs.";
+        for _ in 0..3 {
+            guard.track_text(text);
+            guard.track_text("short");
+        }
+        assert!(guard.forced_answer.is_empty());
+        guard.track_text(text);
+        assert!(!guard.forced_answer.is_empty());
     }
 
     #[test]
