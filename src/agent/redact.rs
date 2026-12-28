@@ -419,7 +419,7 @@ impl Redactor {
 
     /// The request to send instead of `request`. Call `take_notice` after it.
     pub fn mask_request(&self, request: &ChatRequest) -> ChatRequest {
-        ChatRequest { messages: self.mask_messages(&request.messages), tools: request.tools.clone(), temperature: request.temperature, max_tokens: request.max_tokens, reasoning: request.reasoning.clone() }
+        ChatRequest { messages: self.mask_messages(&request.messages), tools: request.tools.clone(), temperature: request.temperature, repeat_penalty: request.repeat_penalty, max_tokens: request.max_tokens, reasoning: request.reasoning.clone() }
     }
 
     /// Masks text only to show it (the context viewer): no notice is queued for it.

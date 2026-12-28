@@ -103,6 +103,7 @@ pub fn request(source: &str, max_tokens: u64) -> ChatRequest {
     ChatRequest {
         messages: vec![json!({ "role": "system", "content": SYSTEM }), json!({ "role": "user", "content": prompt })],
         temperature: Some(0.0),
+        repeat_penalty: None,
         max_tokens: Some(max_tokens),
         // A summary needs no thinking: a reasoning model would spend the whole limit on it.
         reasoning: Some("off".into()),

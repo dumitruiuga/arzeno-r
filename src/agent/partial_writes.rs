@@ -40,6 +40,39 @@ pub fn detect_runaway_reasoning(reasoning: &str, limit_tokens: u64) -> Option<Ru
     (reasoning.split('\n').filter(|line| code.is_match(line)).take(40).count() >= 40).then_some(Runaway::Code)
 }
 
+/// Longest block, in bytes, looked for by `repeated_text_end`.
+const LOOP_PERIOD: usize = 400;
+/// Copies of a block, and bytes of copies, before a reply counts as looping: enough that lists, tables and code with
+/// a few equal lines are left alone.
+const LOOP_COPIES: usize = 8;
+const LOOP_BYTES: usize = 600;
+
+/// Whether the text ends in one block written over and over (a model stuck on a line or a paragraph). Returns where to
+/// cut it: after the first copy. A block with hardly any letters or digits (a rule, a row of dashes) does not count.
+pub fn repeated_text_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    for period in 1..=LOOP_PERIOD.min(len / 2) {
+        let needed = (period * LOOP_COPIES).max(LOOP_BYTES);
+        if needed > len {
+            continue;
+        }
+        let mut start = len - period;
+        while start > 0 && bytes[start - 1] == bytes[start - 1 + period] {
+            start -= 1;
+        }
+        if len - start < needed || bytes[len - period..].iter().filter(|b| b.is_ascii_alphanumeric()).count() < 3 {
+            continue;
+        }
+        let mut cut = start + period;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return Some(cut);
+    }
+    None
+}
+
 /// Lines of one write_file part after which the reply is stopped and the part saved: half again the part size the
 /// model is asked for, so a part a little over it is still written whole.
 pub fn part_stop_lines_for(max_tokens: u64) -> usize {
@@ -494,6 +527,13 @@ mod tests {
         let code = "  let value_of_something = compute(another_thing, 1);\n".repeat(60);
         assert_eq!(detect_runaway_reasoning(&code, 3000), Some(Runaway::Code));
         assert_eq!(detect_runaway_reasoning(&"Let me think about the layout of the project.\n".repeat(100), 3000), None);
+        let line = "`0xB0000` = `0xFFFF8000001090F0` & `0xFFFFF`? `0x90F0` — nu.\n\n";
+        let looping = format!("Verific adresa.\n\n{}`0xB000", line.repeat(20));
+        let kept = &looping[..repeated_text_end(&looping).unwrap()];
+        assert!(kept.starts_with("Verific adresa.") && kept.matches("0xB0000").count() == 1, "{kept}");
+        assert_eq!(repeated_text_end(&line.repeat(7)), None);
+        assert_eq!(repeated_text_end(&format!("| a | b |\n|{}|\n", "-".repeat(900))), None);
+        assert_eq!(repeated_text_end(&(1..200).map(|i| format!("- item number {i}\n")).collect::<String>()), None);
         assert_eq!(part_stop_lines_for(2048), 225);
         assert_eq!(count_escaped_lines(r"a\nb\\nc\\\nd"), 2);
     }

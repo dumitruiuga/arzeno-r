@@ -38,6 +38,8 @@ pub struct ChatRequest {
     pub messages: Vec<Value>,
     pub tools: Vec<Value>,
     pub temperature: Option<f64>,
+    /// Sent only to servers known to take it (see `takes_repeat_penalty`).
+    pub repeat_penalty: Option<f64>,
     pub max_tokens: Option<u64>,
     /// `auto`, `off`, `low`, `medium`, `high` or `xhigh`.
     pub reasoning: Option<String>,
@@ -579,6 +581,32 @@ impl Collector {
     }
 }
 
+/// Whether the server takes `repeat_penalty`: Ollama (by its address) and llama.cpp (it answers /props). Others are not
+/// sent it, as strict ones refuse unknown fields. What a server answered is remembered.
+async fn takes_repeat_penalty(client: &reqwest::Client, config: &ProviderConfig) -> bool {
+    static KNOWN: OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = OnceLock::new();
+    if config.kind != "OpenAICompatible" {
+        return false;
+    }
+    if config.base_url.to_lowercase().contains("ollama") {
+        return true;
+    }
+    let trimmed = config.base_url.trim().trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(answer) = known.lock().unwrap_or_else(|e| e.into_inner()).get(&root) {
+        return *answer;
+    }
+    let probe = client.get(format!("{root}/props")).timeout(Duration::from_secs(4));
+    let probe = if config.api_key.is_empty() { probe } else { probe.bearer_auth(&config.api_key) };
+    // Unreachable: asked again next time.
+    let Ok(response) = probe.send().await else { return false };
+    let body = if response.status().is_success() { response.json::<Value>().await.unwrap_or_default() } else { Value::Null };
+    let llama = body.get("default_generation_settings").is_some() || body.get("total_slots").is_some() || body["role"] == "router";
+    known.lock().unwrap_or_else(|e| e.into_inner()).insert(root, llama);
+    llama
+}
+
 /// One request. `idle` is how long the server may stay silent between two chunks.
 pub async fn complete(
     client: &reqwest::Client,
@@ -600,7 +628,13 @@ pub async fn complete(
     let mut builder = if anthropic {
         client.post(anthropic_url(&config.base_url, "messages")).header("anthropic-version", ANTHROPIC_VERSION).header("x-api-key", &config.api_key).json(&anthropic_body(config, request, stream))
     } else {
-        let builder = client.post(endpoint(&config.base_url)).json(&request_body(config, request, stream));
+        let mut body = request_body(config, request, stream);
+        if let Some(penalty) = request.repeat_penalty {
+            if takes_repeat_penalty(client, config).await {
+                body["repeat_penalty"] = json!(penalty);
+            }
+        }
+        let builder = client.post(endpoint(&config.base_url)).json(&body);
         if config.api_key.is_empty() { builder } else { builder.bearer_auth(&config.api_key) }
     };
     builder = builder.header("accept", if stream { "text/event-stream" } else { "application/json" });
@@ -743,7 +777,7 @@ mod tests {
     #[test]
     fn request_body_has_tools_and_the_reasoning_the_server_understands() {
         let config = ProviderConfig { id: "p".into(), name: "P".into(), kind: "OpenAICompatible".into(), base_url: "http://x/v1/".into(), model: "m".into(), api_key: String::new() };
-        let request = ChatRequest { messages: vec![json!({ "role": "user", "content": "hi" })], tools: vec![json!({ "name": "read_file", "description": "d", "parameters": { "type": "object" }, "deferred": false })], temperature: Some(0.2), max_tokens: Some(100), reasoning: Some("off".into()) };
+        let request = ChatRequest { messages: vec![json!({ "role": "user", "content": "hi" })], tools: vec![json!({ "name": "read_file", "description": "d", "parameters": { "type": "object" }, "deferred": false })], temperature: Some(0.2), max_tokens: Some(100), reasoning: Some("off".into()), repeat_penalty: None };
         let body = request_body(&config, &request, true);
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
         assert!(body["tools"][0]["function"].get("deferred").is_none());
@@ -785,6 +819,7 @@ mod tests {
                 json!({ "role": "user", "content": [{ "type": "text", "text": "and look" }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }, { "type": "image_url", "image_url": { "url": "https://x/y.png" } }] }),
             ],
             tools: vec![json!({ "name": "read_file", "description": "d", "parameters": { "type": "object" } })],
+            repeat_penalty: None,
             temperature: Some(1.7),
             max_tokens: Some(1234),
             reasoning: None,
@@ -944,6 +979,29 @@ mod tests {
         assert_eq!(effective_base_url(&config("OpenAICompatible", "")), "http://localhost:11434/v1");
         assert_eq!(effective_base_url(&config("GoogleGemini", "http://proxy/v1beta/openai")), "http://proxy/v1beta/openai", "one that is set wins");
         assert_eq!(anthropic_url("https://api.anthropic.com/v1", "messages"), "https://api.anthropic.com/v1/messages");
+    }
+
+    #[tokio::test]
+    async fn only_llama_cpp_and_ollama_are_sent_the_repeat_penalty() {
+        use axum::{routing::{get, post}, Json, Router};
+        for llama in [true, false] {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+            let kept = seen.clone();
+            let mut app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| async move {
+                *kept.lock().unwrap() = body;
+                Json(json!({ "choices": [{ "message": { "content": "ok" }, "finish_reason": "stop" }] }))
+            }));
+            if llama {
+                app = app.route("/props", get(|| async { Json(json!({ "total_slots": 1 })) }));
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let config = ProviderConfig { id: "p".into(), name: "P".into(), kind: "OpenAICompatible".into(), base_url: base, model: "m".into(), api_key: String::new() };
+            let request = ChatRequest { messages: vec![json!({ "role": "user", "content": "hi" })], repeat_penalty: Some(1.1), ..Default::default() };
+            complete(&reqwest::Client::new(), &config, &request, false, Duration::from_secs(10), &CancellationToken::new(), &mut |_| {}).await.unwrap();
+            assert_eq!(seen.lock().unwrap().get("repeat_penalty").cloned(), llama.then(|| json!(1.1)));
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::announcement::is_announcement_only;
 use super::compaction;
 use super::memory::MemoryStore;
-use super::partial_writes::{count_escaped_lines, writing_preview, describe_kept_part, describe_length_cut, describe_salvaged_write, detect_runaway_reasoning, part_stop_lines_for, runaway_reasoning_limit, PartWriteTracker, Runaway, SalvagedWrite};
+use super::partial_writes::{count_escaped_lines, writing_preview, describe_kept_part, describe_length_cut, describe_salvaged_write, detect_runaway_reasoning, part_stop_lines_for, repeated_text_end, runaway_reasoning_limit, PartWriteTracker, Runaway, SalvagedWrite};
 use super::redact::Redactor;
 use super::reread::RereadGuard;
 pub use super::context::{build_user_content, message_tokens, prepare_images, LiveContext};
@@ -27,6 +27,8 @@ use super::{approval_scope, describe_call, is_read_only_mode, is_read_only_tool,
 use crate::provider::{effective_base_url, complete, estimate_tokens, ChatRequest, Completion, Delta, ProviderError, ToolCall};
 use crate::settings::{active_provider, cap_tool_round, compaction_enabled, compaction_strategy, compact_tool_output, context_window, explore_max_steps, file_part_lines, keep_recent_messages, max_consecutive_failures, max_empty_nudges, max_goal_rounds, max_identical_calls, max_identical_shell_calls, max_length_recoveries, max_overflow_rounds, max_provider_retries, max_repeat_strikes, max_tool_calls_per_response, output_token_budget, spill_threshold_chars, subagent_max_steps, web_summary_threshold};
 const MAX_REPEATED_RESULT_CHARS: usize = 6000;
+/// Replies stopped for repeating their own text before the run gives up.
+const MAX_LOOP_STOPS: u32 = 3;
 const TOOL_RESULT_CHAR_LIMIT: usize = 100_000;
 /// The prefix of a repeated-call result, so the loop can tell a repeat from a real failure.
 const REPEATED_CALL_PREFIX: &str = "This exact ";
@@ -140,6 +142,8 @@ enum Reply {
     Done(Completion),
     /// The reply was stopped because its reasoning ran away; the reason, for the model and the user.
     Runaway(String),
+    /// The reply was stopped because it kept writing the same text; it is cut after the first copy.
+    Looped { content: String, reasoning: String },
 }
 
 /// llama.cpp refuses a whole reply whose tool call (or template syntax) its parser cannot read.
@@ -155,6 +159,7 @@ pub async fn ask_model(settings: &Value, project_root: &std::path::Path, system:
     let request = ChatRequest {
         messages: vec![json!({ "role": "system", "content": system }), json!({ "role": "user", "content": user })],
         temperature: Some(temperature.min(settings["temperature"].as_f64().unwrap_or(temperature))),
+        repeat_penalty: None,
         max_tokens: Some((window / 125).clamp(512, 2000)),
         ..Default::default()
     };
@@ -450,6 +455,7 @@ impl Agent {
             messages,
             tools,
             temperature: self.settings["temperature"].as_f64(),
+            repeat_penalty: self.settings["repeatPenalty"].as_f64(),
             max_tokens: Some(room),
             // Thinking about a summary only fills the context that is being freed.
             reasoning: Some("off".into()),
@@ -580,6 +586,7 @@ impl Agent {
             messages,
             tools: tools.clone(),
             temperature: self.settings["temperature"].as_f64(),
+            repeat_penalty: self.settings["repeatPenalty"].as_f64(),
             max_tokens: Some(output_token_budget(window).min(SUGGESTION_MAX_TOKENS)),
             reasoning: self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string),
         };
@@ -656,6 +663,7 @@ impl Agent {
         let mut step = 0usize;
         let (mut overflow_rounds, mut squeeze) = (0u32, 1.0f64);
         let mut unreadable_replies = 0u32;
+        let mut loop_stops = 0u32;
         let mut summary_failed = false;
         loop {
             if cancel.is_cancelled() {
@@ -740,6 +748,7 @@ impl Agent {
                 messages,
                 tools: if drop_tools { Vec::new() } else { tools.clone() },
                 temperature: self.settings["temperature"].as_f64(),
+                repeat_penalty: self.settings["repeatPenalty"].as_f64(),
                 max_tokens: Some(output_budget),
                 reasoning: next_reasoning.take().or_else(|| self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string)),
             };
@@ -763,6 +772,28 @@ impl Agent {
                     host.thinking(&format!("Stopped the model's reasoning: {reason}. Asking again with reasoning turned off."), false);
                     self.history.push(json!({ "role": "user", "content": format!("<system-reminder>Your previous reply was stopped because {reason}; that reasoning was discarded and nothing was done. Think only briefly. Do not draft code or file contents in your reasoning: write them directly as the arguments of the tool call (write_file, edit_file). For a large file, write the first part with write_file, then each next part with write_file and append: true, one part per call.</system-reminder>") }));
                     next_reasoning = Some("off".into());
+                    step = step.saturating_sub(1);
+                    continue;
+                }
+                // The copies are dropped from the page and from the history: left in the context, they start the loop again.
+                Ok(Reply::Looped { content, reasoning }) => {
+                    if !reasoning.is_empty() {
+                        host.thinking(&reasoning, true);
+                        host.thinking(&reasoning, false);
+                    }
+                    if !content.is_empty() {
+                        host.agent_message(&content, false, None);
+                        self.history.push(json!({ "role": "assistant", "content": content }));
+                    }
+                    loop_stops += 1;
+                    if loop_stops >= MAX_LOOP_STOPS {
+                        let gave_up = format!("The run stopped: the model kept writing the same text over and over, {loop_stops} times. Start a new conversation or ask for a smaller step.");
+                        host.agent_message(&gave_up, false, None);
+                        self.history.push(json!({ "role": "assistant", "content": gave_up }));
+                        break;
+                    }
+                    host.thinking("The model kept repeating the same text; stopped it, removed the repeats and asked it to act instead.", false);
+                    self.history.push(json!({ "role": "user", "content": "<system-reminder>Your previous reply was stopped because you kept writing the same text; the repeats were removed. Do not work it out by hand again: take one concrete step with a tool (run a command, read a file or make an edit), or say what you are stuck on.</system-reminder>" }));
                     step = step.saturating_sub(1);
                     continue;
                 }
@@ -882,6 +913,7 @@ impl Agent {
                 }
             } else if !completion.tool_calls.is_empty() {
                 length_recoveries = 0;
+                loop_stops = 0;
             }
 
             let mut assistant = json!({ "role": "assistant", "content": completion.content });
@@ -1157,12 +1189,22 @@ impl Agent {
             let (mut checked_at, mut part_checked_at) = (0usize, 0usize);
             let mut runaway: Option<Runaway> = None;
             let mut oversized: Option<(usize, String)> = None;
+            // Where to cut the reply and the reasoning once one of them loops; checked as they grow.
+            let (mut reply_loop, mut reasoning_loop): (Option<usize>, Option<usize>) = (None, None);
+            let (mut reply_checked_at, mut thought_checked_at) = (0usize, 0usize);
             let result = {
                 let mut on_delta = |delta: Delta| match delta {
                     Delta::Content(text) => {
                         if last_emit.elapsed() >= Duration::from_millis(40) {
                             last_emit = Instant::now();
                             host.agent_message(&text, true, None);
+                        }
+                        if reply_loop.is_none() && text.len().saturating_sub(reply_checked_at) >= 500 {
+                            reply_checked_at = text.len();
+                            reply_loop = repeated_text_end(&text);
+                            if reply_loop.is_some() {
+                                abort.cancel();
+                            }
                         }
                         content = text;
                     }
@@ -1176,6 +1218,13 @@ impl Agent {
                             checked_at = text.len();
                             runaway = detect_runaway_reasoning(&text, guard_tokens);
                             if runaway.is_some() {
+                                abort.cancel();
+                            }
+                        }
+                        if reasoning_loop.is_none() && text.len().saturating_sub(thought_checked_at) >= 500 {
+                            thought_checked_at = text.len();
+                            reasoning_loop = repeated_text_end(&text);
+                            if reasoning_loop.is_some() {
                                 abort.cancel();
                             }
                         }
@@ -1216,6 +1265,11 @@ impl Agent {
                 let call = ToolCall { id: format!("call_{}", crate::server::auth::random_token(6)), name: "write_file".into(), parameters: json!({}), invalid_arguments: true, raw_arguments: Some(raw) };
                 let metrics = json!({ "tokens": tokens, "completionTokens": tokens, "durationMs": duration_ms, "tokensPerSecond": tokens as f64 / (duration_ms.max(1) as f64 / 1000.0), "promptTokens": null });
                 return Ok(Reply::Done(Completion { content, reasoning, tool_calls: vec![call], stop_reason: "length".into(), metrics: Some(metrics), part_cut_at_lines: Some(lines) }));
+            }
+            if (reply_loop.is_some() || reasoning_loop.is_some()) && !whole {
+                content.truncate(reply_loop.unwrap_or(content.len()));
+                reasoning.truncate(reasoning_loop.unwrap_or(reasoning.len()));
+                return Ok(Reply::Looped { content, reasoning });
             }
             let answered = matches!(&result, Ok(done) if !done.content.is_empty() || !done.tool_calls.is_empty());
             if let Some(runaway) = runaway.filter(|_| !answered) {
@@ -1390,6 +1444,7 @@ impl Agent {
                 json!({ "role": "user", "content": format!("Web page content:\n<page>\n{content}\n</page>\n\n{question}") }),
             ],
             temperature: Some(0.0),
+            repeat_penalty: None,
             max_tokens: Some(4000),
             ..Default::default()
         };
@@ -2184,7 +2239,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_full_conversation_gets_smaller_even_when_the_model_writes_no_summary() {
-        let big = "word ".repeat(4000);
+        let big: String = (0..4000).map(|i| format!("w{i} ")).collect();
         let (base, seen) = fake_server(vec![text_reply(&big), text_reply(""), text_reply(""), text_reply(""), text_reply(""), text_reply("")]).await;
         let (mut agent, _) = agent_for(&base, "summary-full");
         run(&mut agent, &Recorder::default(), "go", "agent").await;
@@ -2317,7 +2372,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn runaway_reasoning_is_stopped_and_asked_again_without_thinking() {
-        let thinking = "  let value = compute(something, another);\n".repeat(100);
+        let thinking: String = (0..100).map(|i| format!("  let value{i} = compute(something, another);\n")).collect();
         let (base, seen) = fake_server(vec![stream_reply(vec![json!({ "choices": [{ "delta": { "reasoning_content": thinking } }] })]), text_reply("Done.")]).await;
         let (mut agent, _) = agent_for(&base, "runaway");
         let host = Recorder::default();
@@ -2325,6 +2380,19 @@ pub(crate) mod tests {
         let second = seen.lock().unwrap()[1].clone();
         assert_eq!(second["chat_template_kwargs"]["enable_thinking"], false);
         assert!(last_message(&second).contains("writing code in its thinking"), "{}", last_message(&second));
+        assert!(host.lines().contains(&"message:Done.".to_string()), "{:?}", host.lines());
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_repeats_itself_is_cut_and_asked_to_act() {
+        let looping = "0xB0000 is not 0x90F0, checking again.\n".repeat(40);
+        let (base, seen) = fake_server(vec![text_reply(&looping), text_reply("Done.")]).await;
+        let (mut agent, _) = agent_for(&base, "looping");
+        let host = Recorder::default();
+        run(&mut agent, &host, "go", "agent").await;
+        let second = seen.lock().unwrap()[1].clone();
+        assert!(last_message(&second).contains("same text"), "{}", last_message(&second));
+        assert_eq!(second["messages"].to_string().matches("checking again").count(), 1, "the repeats left the context");
         assert!(host.lines().contains(&"message:Done.".to_string()), "{:?}", host.lines());
     }
 
