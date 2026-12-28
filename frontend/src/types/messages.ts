@@ -105,6 +105,7 @@ export type ExtensionMessage =
   | { type: 'projects'; projects: Array<{ name: string; path: string; active: boolean; working?: boolean }> }
   | { type: 'conversation-search-results'; query: string; results: ConversationSearchHit[]; projects: ProjectSummary[] }
   | { type: 'installed-items'; items: InstalledItem[] }
+  | ({ type: 'memory-state' } & MemoryState)
   | { type: 'provider-status'; providerId: string; state: 'loading' | 'ok' | 'error'; message: string }
   | { type: 'selected-mode'; mode: ChatMode };
 
@@ -161,7 +162,9 @@ export type WebviewMessage =
   | { type: 'conversation-open'; workspaceId: string; conversationId: string; projectPath?: string }
   | { type: 'project-delete'; workspaceId: string; projectPath?: string }
   | { type: 'install-local'; pick: 'folder' | 'file' }
-  | { type: 'remove-installed'; path: string };
+  | { type: 'remove-installed'; path: string }
+  | { type: 'get-memory' }
+  | { type: 'remove-memory'; target: 'user' | 'project'; entry: string };
 
 export type AgentStatus = 'idle' | 'thinking' | 'tool' | 'error';
 
@@ -211,4 +214,11 @@ export interface BackgroundShellInfo {
   exitCode: number | null;
   startedAt: number;
   output: string;
+}
+
+/** What the agent keeps between conversations, as shown in Settings. */
+export interface MemoryState {
+  user: string[];
+  project: string[];
+  limits: { user: number; project: number };
 }

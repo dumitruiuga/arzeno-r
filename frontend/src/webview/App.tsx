@@ -1,3 +1,4 @@
+import type { MemoryState } from '../types/messages';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -53,6 +54,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [mode, setMode] = useState<ChatMode>('agent');
   const [customAgents, setCustomAgents] = useState<CustomAgentInfo[]>([]);
   const [storeItems, setStoreItems] = useState<StoreItem[]>([]);
+  const [memory, setMemory] = useState<MemoryState | undefined>();
   const [installedItems, setInstalledItems] = useState<InstalledItem[]>([]);
   const [hostInfo, setHostInfo] = useState<{ kind: 'vscode' | 'desktop' | 'web'; workspace?: string }>({ kind: 'vscode' });
   const [innerWidth, setWindowWidth] = useState(window.innerWidth);
@@ -616,6 +618,9 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
         case 'store-items':
           setStoreItems(msg.items || []);
           break;
+        case 'memory-state':
+          setMemory({ user: msg.user, project: msg.project, limits: msg.limits });
+          break;
         case 'installed-items':
           setInstalledItems(msg.items || []);
           break;
@@ -1121,7 +1126,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
         </div>
       )}
 
-      {showSettings && <SettingsPanel initialCategory={settingsCategory} initialSettings={settings} providerModels={providerModels} storeItems={storeItems} installedItems={installedItems} providerStatus={providerStatus} storeUpdates={storeUpdates} storeStatus={storeStatus} updateInfo={updateInfo} onMessage={onMessage} onClose={() => setShowSettings(false)} />}
+      {showSettings && <SettingsPanel initialCategory={settingsCategory} initialSettings={settings} providerModels={providerModels} storeItems={storeItems} installedItems={installedItems} memory={memory} providerStatus={providerStatus} storeUpdates={storeUpdates} storeStatus={storeStatus} updateInfo={updateInfo} onMessage={onMessage} onClose={() => setShowSettings(false)} />}
 
       <div className="conversation" ref={conversationRef} onScroll={handleConversationScroll}>
         {timeline.length === 0 && !error && (

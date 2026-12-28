@@ -932,3 +932,4 @@ body.dragging-window, body.dragging-window * { cursor: grabbing !important; user
 .shell-block:hover .shell-copy, .shell-copy:focus-visible { opacity: 1; }
 .shell-more { display: block; width: 100%; padding: 4px 10px 6px; color: var(--text-3); font-size: 11px; text-align: left; }
 .shell-more:hover { color: var(--text); }
+.memory-entry { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }

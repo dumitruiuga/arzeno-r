@@ -23,13 +23,16 @@ impl MemoryTarget {
         }
     }
 
-    fn limit(self) -> usize {
+    pub fn limit(self) -> usize {
         match self {
             MemoryTarget::User => 1400,
             MemoryTarget::Project => 2400,
         }
     }
 }
+
+/// Several conversations may save at once; each change reads and writes the whole file.
+static WRITING: Mutex<()> = Mutex::new(());
 
 const SEPARATOR: &str = "\n\u{a7}\n";
 
@@ -95,10 +98,15 @@ impl MemoryStore {
         std::fs::rename(&temporary, file)
     }
 
+    /// Deletes exactly this entry (from the Settings page).
+    pub fn remove(&self, target: MemoryTarget, entry: &str) -> Result<(), String> {
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let entries: Vec<String> = self.entries(target).into_iter().filter(|item| item != entry).collect();
+        self.save(target, &entries).map_err(|e| e.to_string())
+    }
+
     /// Applies one change and returns what to tell the model, or the reason it cannot.
     pub fn update(&self, target: MemoryTarget, action: &str, content: &str, old_text: &str) -> Result<String, String> {
-        // Several conversations may save at once; each change reads and writes the whole file.
-        static WRITING: Mutex<()> = Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let name = target.name();
         let entries = self.entries(target);
@@ -174,6 +182,18 @@ pub fn run_tool(store: &MemoryStore, parameters: &serde_json::Value) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_deleted_from_settings_is_exactly_that_one() {
+        let dir = std::env::temp_dir().join(format!("arzeno-memory-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = MemoryStore::new(&dir.join("proj"), &dir);
+        store.update(MemoryTarget::User, "add", "Uses tabs", "").unwrap();
+        store.update(MemoryTarget::User, "add", "Uses tabs in Go", "").unwrap();
+        store.remove(MemoryTarget::User, "Uses tabs").unwrap();
+        assert_eq!(store.entries(MemoryTarget::User), vec!["Uses tabs in Go".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn entries_are_added_replaced_and_removed_unsafe_or_oversized_ones_refused() {

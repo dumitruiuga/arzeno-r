@@ -1,3 +1,4 @@
+import type { MemoryState } from '../types/messages';
 import React, { useEffect, useState } from 'react';
 import { LANGUAGE_OPTIONS, useI18n } from './i18n';
 import { IconX } from './Icons';
@@ -15,6 +16,7 @@ export interface SettingsPanelProps {
   providerModels: Record<string, Array<{ id: string; contextLength?: number; vision?: boolean }>>;
   storeItems: StoreItem[];
   installedItems?: InstalledItem[];
+  memory?: MemoryState;
   providerStatus?: Record<string, { state: 'loading' | 'ok' | 'error'; message: string }>;
   storeUpdates?: Record<string, boolean>;
   storeStatus?: { message: string; error?: boolean };
@@ -94,7 +96,7 @@ const JsonSetting: React.FC<{ label: string; hint: string; invalid: string; valu
   );
 };
 
-export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, initialSettings, providerModels, storeItems, installedItems = [], providerStatus = {}, storeUpdates = {}, storeStatus, updateInfo, onMessage, onClose }) => {
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, initialSettings, providerModels, storeItems, installedItems = [], memory, providerStatus = {}, storeUpdates = {}, storeStatus, updateInfo, onMessage, onClose }) => {
   const { lang, setLang, t } = useI18n();
   const [activeCategory, setActiveCategory] = useState('interface');
   useEffect(() => {
@@ -105,6 +107,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
   // The About section asks for the update status when it is opened (a recent check is reused by the host).
   useEffect(() => {
     if (activeCategory === 'about') onMessage({ type: 'check-update' });
+    if (activeCategory === 'memory') onMessage({ type: 'get-memory' });
   }, [activeCategory]);
   const [modelSearch, setModelSearch] = useState('');
   const [openModelProvider, setOpenModelProvider] = useState<string | null>(null);
@@ -274,7 +277,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
       </div>
 
       <nav className="settings-category-nav" aria-label={t('settings.categories')}>
-        {[['interface', t('settings.interface')], ['providers', t('settings.providers')], ['permissions', t('settings.permissions')], ['mcp', t('settings.mcp')], ['runtime', t('settings.runtime')], ['store', t('settings.store')], ['about', t('settings.about')]].map(([category, label]) => (
+        {[['interface', t('settings.interface')], ['providers', t('settings.providers')], ['permissions', t('settings.permissions')], ['mcp', t('settings.mcp')], ['runtime', t('settings.runtime')], ['store', t('settings.store')], ['memory', t('settings.memory')], ['about', t('settings.about')]].map(([category, label]) => (
           <button
             type="button"
             key={category}
@@ -356,6 +359,23 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
           ))}
           {storeItems.length === 0 && <small className="settings-empty">{t('settings.noStoreItems')}</small>}
         </div>
+      </section>
+
+      <section className="settings-category settings-category-memory" data-active={activeCategory === 'memory'}>
+        <div className="settings-category-heading">
+          <span className="settings-category-index">08</span>
+          <div><strong>{t('settings.memory')}</strong><small>{t('memory.hint')}</small></div>
+        </div>
+        {memory && (['user', 'project'] as const).map((target) => <div className="store-installed" key={target}>
+          <strong className="store-section-title">{t(target === 'user' ? 'memory.user' : 'memory.project')} · {t('memory.used', { used: memory[target].join('\n§\n').length, limit: memory.limits[target] })}</strong>
+          {memory[target].map((entry) => <article className="store-card" key={entry}>
+            <div className="store-card-copy"><span className="memory-entry">{entry}</span></div>
+            <div className="store-card-actions">
+              <button type="button" className="settings-button settings-button-danger" onClick={() => askRemove(t('memory.confirmTitle'), entry, t('settings.remove'), () => onMessage({ type: 'remove-memory', target, entry }))}>{t('settings.remove')}</button>
+            </div>
+          </article>)}
+          {memory[target].length === 0 && <small className="settings-empty">{t('memory.empty')}</small>}
+        </div>)}
       </section>
 
       {/* Provider list */}

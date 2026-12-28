@@ -180,6 +180,13 @@ const hu: Translation = {
   'settings.streamResponses': 'Modellválaszok streamelése',
   'settings.save': 'Beállítások mentése',
   'settings.newProvider': 'Új szolgáltató',
+  'settings.memory': 'Memória',
+  'memory.hint': 'Amit az ügynök a beszélgetések között megjegyez. Minden beszélgetés elején elolvassa.',
+  'memory.user': 'Rólad (minden projekt)',
+  'memory.project': 'Erről a projektről',
+  'memory.empty': 'Még nincs semmi elmentve.',
+  'memory.confirmTitle': 'Törlöd ezt a jegyzetet?',
+  'memory.used': '{used} / {limit} karakter',
 };
 
 export default hu;

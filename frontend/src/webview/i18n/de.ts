@@ -180,6 +180,13 @@ const de: Translation = {
   'settings.streamResponses': 'Modellantworten streamen',
   'settings.save': 'Einstellungen speichern',
   'settings.newProvider': 'Neuer Provider',
+  'settings.memory': 'Gedächtnis',
+  'memory.hint': 'Was der Agent zwischen Unterhaltungen behält. Er liest es zu Beginn jeder Unterhaltung.',
+  'memory.user': 'Über dich (alle Projekte)',
+  'memory.project': 'Über dieses Projekt',
+  'memory.empty': 'Noch nichts gespeichert.',
+  'memory.confirmTitle': 'Diese Notiz löschen?',
+  'memory.used': '{used} von {limit} Zeichen',
 };
 
 export default de;

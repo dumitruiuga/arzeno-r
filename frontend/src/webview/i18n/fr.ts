@@ -180,6 +180,13 @@ const fr: Translation = {
   'settings.streamResponses': 'Diffuser les réponses du modèle',
   'settings.save': 'Enregistrer les paramètres',
   'settings.newProvider': 'Nouveau fournisseur',
+  'settings.memory': 'Mémoire',
+  'memory.hint': 'Ce que l’agent retient entre les conversations. Il la lit au début de chacune.',
+  'memory.user': 'À propos de vous (tous les projets)',
+  'memory.project': 'À propos de ce projet',
+  'memory.empty': 'Rien d’enregistré pour le moment.',
+  'memory.confirmTitle': 'Supprimer cette note ?',
+  'memory.used': '{used} sur {limit} caractères',
 };
 
 export default fr;

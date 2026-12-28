@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::server::updates;
+use crate::agent::memory::{MemoryStore, MemoryTarget};
 use crate::agent::run::{Agent, AgentOptions, Approval, ApprovalMeta, Host};
 use crate::agent::shell::BackgroundShells;
 use crate::config::{agent_environment, ServerConfig};
@@ -524,6 +525,14 @@ impl Controller {
             }
             kind @ ("install-store-item" | "uninstall-store-item" | "check-store-update" | "update-store-item" | "search-store") => inner.store_action(kind, &message).await,
             "remove-installed" => inner.remove_installed(&text(&message, "path")),
+            "get-memory" => inner.emit(inner.memory_message()),
+            "remove-memory" => {
+                let target = if message["target"] == json!("user") { MemoryTarget::User } else { MemoryTarget::Project };
+                if let Err(error) = inner.memory().remove(target, &text(&message, "entry")) {
+                    inner.emit(json!({ "type": "error", "message": format!("Could not change memory: {error}") }));
+                }
+                inner.emit(inner.memory_message());
+            }
             // The sidebar: the page asks, the server tells it where to go (as the TypeScript server does).
             "open-folder" => inner.emit(json!({ "__srv": { "type": "new-project" } })),
             "project-switch" => {
@@ -1453,6 +1462,18 @@ impl Inner {
                 }
             }
         }
+    }
+
+    fn memory(&self) -> MemoryStore {
+        MemoryStore::new(&self.root, &self.ctx.config.server_home)
+    }
+
+    fn memory_message(&self) -> Value {
+        let memory = self.memory();
+        json!({
+            "type": "memory-state", "user": memory.entries(MemoryTarget::User), "project": memory.entries(MemoryTarget::Project),
+            "limits": { "user": MemoryTarget::User.limit(), "project": MemoryTarget::Project.limit() }
+        })
     }
 
     fn remove_installed(&self, path: &str) {
