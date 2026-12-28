@@ -1,7 +1,7 @@
 'use strict';
 // Arzeno-R desktop: the Rust server as a child process, shown in its own window. The server listens on this machine
 // only, on a free port, and signs the window in with a random token made here (nothing else gets in without a password).
-const { app, BrowserWindow, dialog, Menu, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -146,21 +146,48 @@ function buildMenu() {
 }
 
 // Only the Windows installer and the AppImage can replace themselves; the others show the release page in About.
-function updateQuietly() {
-  if (!app.isPackaged || process.platform === 'darwin' || process.env.PORTABLE_EXECUTABLE_DIR || (process.platform === 'linux' && !process.env.APPIMAGE)) return;
+const canUpdate = () => app.isPackaged && process.platform !== 'darwin' && !process.env.PORTABLE_EXECUTABLE_DIR && !(process.platform === 'linux' && !process.env.APPIMAGE);
+
+function updater() {
   const { autoUpdater } = require('electron-updater');
   autoUpdater.allowPrerelease = app.getVersion().startsWith('0.');
-  autoUpdater.checkForUpdatesAndNotify().catch((error) => log.write(`update check: ${error.message}\n`));
+  return autoUpdater;
+}
+
+function updateQuietly() {
+  if (!canUpdate()) return;
+  updater().checkForUpdatesAndNotify().catch((error) => log.write(`update check: ${error.message}\n`));
+}
+
+// The install button in About: download the newer version (or take the one already downloaded) and restart into it.
+async function installUpdate() {
+  try {
+    const autoUpdater = updater();
+    const check = await autoUpdater.checkForUpdates();
+    if (!check?.isUpdateAvailable) return `You have the latest version (${app.getVersion()}).`;
+    await autoUpdater.downloadUpdate();
+    // After the reply has reached the page: the install closes the app.
+    setTimeout(() => autoUpdater.quitAndInstall(false, true), 500);
+    return `Arzeno-R ${check.updateInfo.version} is downloaded. Restarting to install it.`;
+  } catch (error) {
+    log.write(`update install: ${error.message}\n`);
+    return `The update could not be installed: ${error.message}`;
+  }
 }
 
 app.whenReady().then(async () => {
   const logPath = path.join(app.getPath('userData'), 'arzeno-r.log');
   log = fs.createWriteStream(logPath, { flags: 'a' });
   const bounds = readState().bounds || { width: 1280, height: 860 };
-  window = new BrowserWindow({ ...bounds, minWidth: 640, minHeight: 480, title: 'Arzeno-R', backgroundColor: '#17171a', icon: path.join(__dirname, 'build', 'icon.png'), webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+  window = new BrowserWindow({ ...bounds, minWidth: 640, minHeight: 480, title: 'Arzeno-R', backgroundColor: '#17171a', icon: path.join(__dirname, 'build', 'icon.png'), webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, preload: path.join(__dirname, 'preload.js'), additionalArguments: canUpdate() ? ['--arzeno-can-update'] : [] } });
   window.on('close', () => writeState({ bounds: window.getBounds() }));
   window.on('page-title-updated', (event) => event.preventDefault());
   const own = (url) => !!server && url.startsWith(`http://127.0.0.1:${server.port}/`);
+  // Only the server's own page may start an install.
+  ipcMain.handle('arzeno:install-update', (event) => {
+    if (!canUpdate() || !own(event.senderFrame.url)) throw new Error('Not allowed.');
+    return installUpdate();
+  });
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/.test(url) && !own(url)) void shell.openExternal(url);
     return { action: 'deny' };

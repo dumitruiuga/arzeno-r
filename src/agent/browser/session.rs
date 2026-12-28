@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -58,15 +58,32 @@ pub struct BrowserOptions {
     /// The environment the browser starts with (the agent's, not the server's).
     pub env: Vec<(String, String)>,
     pub extra_args: Vec<String>,
+    /// Without any use for this long the browser is closed (`None`: never).
+    pub idle: Option<Duration>,
+}
+
+/// Without any use (no agent action, no input in the live view) the browser is closed, also when a page is still open
+/// on the live view: an animated page keeps a headless browser drawing in software, more than a whole CPU core for
+/// nobody. ARZENO_BROWSER_IDLE_MINUTES sets the time (0: never); by default only a headless browser is closed, after
+/// 10 minutes, never a window the user can see.
+pub fn idle_time(set: Option<&str>, headless: bool) -> Option<Duration> {
+    let minutes = match set.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => value.parse::<f64>().unwrap_or(0.0),
+        None if headless => 10.0,
+        None => 0.0,
+    };
+    (minutes > 0.0).then(|| Duration::try_from_secs_f64(minutes * 60.0).ok()).flatten()
 }
 
 impl BrowserOptions {
     pub fn from_environment(env: Vec<(String, String)>) -> Self {
         // The browser is the agent's: its profile lives in the agent's home (the server may be another user).
         let home = env.iter().find(|(k, _)| k == "HOME" || k == "USERPROFILE").map(|(_, v)| v.clone()).or_else(|| std::env::var("HOME").ok()).or_else(|| std::env::var("USERPROFILE").ok()).unwrap_or_default();
+        let headless = std::env::var("ARZENO_BROWSER_HEADLESS").map(|v| !v.is_empty() && v != "0").unwrap_or(false);
         Self {
+            idle: idle_time(std::env::var("ARZENO_BROWSER_IDLE_MINUTES").ok().as_deref(), headless),
             profile_dir: std::env::var("ARZENO_BROWSER_PROFILE").map(PathBuf::from).unwrap_or_else(|_| Path::new(&home).join(".arzeno").join("browser-profile")),
-            headless: std::env::var("ARZENO_BROWSER_HEADLESS").map(|v| !v.is_empty() && v != "0").unwrap_or(false),
+            headless,
             env,
             extra_args: std::env::var("ARZENO_BROWSER_ARGS").map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
         }
@@ -82,6 +99,11 @@ pub struct BrowserSession {
     pub frames: tokio::sync::broadcast::Sender<(String, Value)>,
     /// What the element picker sends back when the user clicks: (CDP session id, the JSON text), or a cancel.
     pub picks: tokio::sync::broadcast::Sender<(String, String)>,
+    /// When it was last used: the idle countdown starts here.
+    last_used: Mutex<Instant>,
+    /// The page that was active when the browser was closed for being idle: reopened when it starts again.
+    reopen: Mutex<Option<String>>,
+    me: Weak<BrowserSession>,
 }
 
 pub fn scripts() -> &'static HashMap<String, String> {
@@ -290,7 +312,7 @@ pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
 
 impl BrowserSession {
     pub fn new(options: BrowserOptions) -> Arc<Self> {
-        Arc::new(Self { options, state: Arc::default(), connection: tokio::sync::Mutex::new(None), child: tokio::sync::Mutex::new(None), frames: tokio::sync::broadcast::channel(8).0, picks: tokio::sync::broadcast::channel(4).0 })
+        Arc::new_cyclic(|me| Self { last_used: Mutex::new(Instant::now()), reopen: Mutex::new(None), me: me.clone(), options, state: Arc::default(), connection: tokio::sync::Mutex::new(None), child: tokio::sync::Mutex::new(None), frames: tokio::sync::broadcast::channel(8).0, picks: tokio::sync::broadcast::channel(4).0 })
     }
 
     /// Host of the active tab, for approval scopes ("clicks on example.com").
@@ -407,7 +429,48 @@ impl BrowserSession {
         Some(format!("ws://127.0.0.1:{port}{path}"))
     }
 
+    /// Restarts the countdown to closing an idle browser: every use goes through connect(), the user's input calls it.
+    pub fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_left(&self, idle: Duration) -> Duration {
+        idle.saturating_sub(self.last_used.lock().unwrap_or_else(|e| e.into_inner()).elapsed())
+    }
+
+    /// One countdown per connection; it ends with it.
+    fn close_when_idle(&self, connection: Arc<Cdp>) {
+        let Some(idle) = self.options.idle else { return };
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            while !connection.closed.load(Ordering::SeqCst) {
+                let Some(session) = me.upgrade() else { return };
+                let left = session.idle_left(idle);
+                if left.is_zero() {
+                    // Held while closing: a use that comes now waits, then starts a new browser.
+                    let mut slot = session.connection.lock().await;
+                    if !slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &connection)) {
+                        return;
+                    }
+                    if !session.idle_left(idle).is_zero() {
+                        continue;
+                    }
+                    let url = {
+                        let state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.tabs.iter().find(|t| state.active.as_deref() == Some(t.target_id.as_str())).map(|t| t.url.clone())
+                    };
+                    *session.reopen.lock().unwrap_or_else(|e| e.into_inner()) = url.filter(|u| ["http:", "https:", "file:"].iter().any(|p| u.starts_with(p)));
+                    session.shut_down(&mut slot).await;
+                    return;
+                }
+                drop(session);
+                tokio::time::sleep(left).await;
+            }
+        });
+    }
+
     async fn connect(&self) -> Result<Arc<Cdp>, String> {
+        self.touch();
         let mut slot = self.connection.lock().await;
         if let Some(existing) = slot.as_ref().filter(|c| !c.closed.load(Ordering::SeqCst)) {
             return Ok(existing.clone());
@@ -480,11 +543,21 @@ impl BrowserSession {
         }
         *slot = Some(connection.clone());
         drop(slot);
+        self.close_when_idle(connection.clone());
         let last = self.state.lock().unwrap_or_else(|e| e.into_inner()).tabs.last().map(|t| t.target_id.clone());
         match last {
             Some(id) => self.activate(&id).await?,
             None => {
                 self.create_tab().await?;
+            }
+        }
+        // Closed for being idle: the page the agent was on comes back, so its next step finds it where it left it.
+        let reopen = self.reopen.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(url) = reopen {
+            let active = self.state.lock().unwrap_or_else(|e| e.into_inner()).active.clone();
+            if let Some(id) = active {
+                let session = self.session(&connection, &id).await?;
+                let _ = connection.send("Page.navigate", json!({ "url": url }), Some(&session), Duration::from_secs(30)).await;
             }
         }
         Ok(connection)
@@ -1110,7 +1183,12 @@ impl BrowserSession {
 
     /// Closes the window the session started (a browser it only connected to is left running).
     pub async fn close(&self) {
-        if let Some(connection) = self.connection.lock().await.take() {
+        let mut slot = self.connection.lock().await;
+        self.shut_down(&mut slot).await;
+    }
+
+    async fn shut_down(&self, slot: &mut Option<Arc<Cdp>>) {
+        if let Some(connection) = slot.take() {
             let _ = connection.send("Browser.close", json!({}), None, Duration::from_secs(5)).await;
             connection.close().await;
         }

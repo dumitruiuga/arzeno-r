@@ -25,7 +25,7 @@
     "productName": "Arzeno-R",
     "copyright": "Arzeno",
     "directories": { "output": "dist", "buildResources": "build" },
-    "files": ["main.js", "package.json"],
+    "files": ["main.js", "preload.js", "package.json"],
     "extraResources": [
       { "from": "stage", "to": "server" }
     ],

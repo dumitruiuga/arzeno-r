@@ -95,6 +95,7 @@ Settings are stored in `state.json`; API keys are encrypted in `secrets.enc.json
 | `ARZENO_ALLOW_INSECURE_HTTP` | | `1`: sign-in cookies without `Secure`, for plain HTTP on a trusted LAN |
 | `ARZENO_PUBLIC_URL`, `ARZENO_TRUST_PROXY` | | behind a reverse proxy with HTTPS |
 | `ARZENO_BROWSER`, `ARZENO_BROWSER_HEADLESS`, `ARZENO_BROWSER_ARGS`, `ARZENO_BROWSER_PROFILE` | | the agent's browser: executable, hidden window, extra flags (`--no-sandbox` in a container), profile folder |
+| `ARZENO_BROWSER_IDLE_MINUTES` | 10 when headless, else 0 | minutes without agent actions or input in the live view after which the browser is closed (0: never) |
 | `PUID`, `PGID` | | as root (a container), everything the agent starts runs as this user and cannot read the server's data |
 
 Rebuild the UI after changing `frontend/`:

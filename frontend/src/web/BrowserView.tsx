@@ -101,11 +101,16 @@ export function BrowserView({ visible, bus, send, sendChat, onPicked }: {
     send({ type: 'browser-viewport', mode: next ? 'phone' : 'desktop' });
   };
 
-  // Watch while visible; the server stops streaming when no tab watches.
+  // Watch while visible and the page is in front; the server stops streaming when no tab watches.
   useEffect(() => {
     if (!visible) return;
-    send({ type: 'browser-watch', on: true });
-    return () => send({ type: 'browser-watch', on: false });
+    const watch = () => send({ type: 'browser-watch', on: !document.hidden });
+    watch();
+    document.addEventListener('visibilitychange', watch);
+    return () => {
+      document.removeEventListener('visibilitychange', watch);
+      send({ type: 'browser-watch', on: false });
+    };
   }, [visible]);
 
   useEffect(() => {

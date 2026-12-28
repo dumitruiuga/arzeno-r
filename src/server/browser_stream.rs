@@ -241,11 +241,16 @@ impl BrowserStream {
 
     // ===== The user's input =====
 
-    pub async fn input(&self, event: &Value) {
-        let Some((cdp, session)) = self.lock().streaming.as_ref().map(|s| (s.cdp.clone(), s.session.clone())) else { return };
-        if cdp.closed.load(std::sync::atomic::Ordering::SeqCst) {
+    pub async fn input(self: &Arc<Self>, event: &Value) {
+        let live = self.lock().streaming.as_ref().map(|s| (s.cdp.clone(), s.session.clone()));
+        let Some((cdp, session)) = live.filter(|(cdp, _)| !cdp.closed.load(std::sync::atomic::Ordering::SeqCst)) else {
+            // Closed for being idle while the page stayed open: a click brings it back.
+            if event["kind"] == "mouse" && event["type"] == "mousePressed" && self.watching() > 0 {
+                self.ensure_streaming().await;
+            }
             return;
-        }
+        };
+        self.session.touch();
         let send = |method: &'static str, params: Value| {
             let (cdp, session) = (cdp.clone(), session.clone());
             async move {

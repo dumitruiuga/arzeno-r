@@ -11,6 +11,7 @@ import { ShellView } from './ShellView';
 import { emit, FilesPane } from './files/FilesPane';
 import { NewProjectDialog } from './ProjectsPage';
 import { useTexts } from './texts';
+import { desktopUpdate } from './desktopUpdate';
 
 type ListDirResult = Extract<ServerToUi, { type: 'list-dir-result' }>;
 export type View = 'chat' | 'files' | 'browser' | 'shell' | 'split';
@@ -130,8 +131,12 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  /** A message for the shared UI. */
+  const toApp = (message: unknown) => window.dispatchEvent(new MessageEvent('message', { data: message }));
+  const updates = useMemo(() => desktopUpdate(toApp), []);
+
   const bridge = useMemo(() => new Bridge(project, {
-    onChat: (message) => window.dispatchEvent(new MessageEvent('message', { data: message })),
+    onChat: (message) => toApp(updates.fromServer(message)),
     onState: setConnection,
     onSignedOut,
     onFailed: () => setConnectionError(true),
@@ -255,7 +260,7 @@ export function WebShell({ project, username, onSignedOut }: { project: string; 
         <App onMessage={(message) => {
           // Opening the browser or picking an element in it: the browser comes into view.
           if (message.type === 'browser-open' || message.type === 'browser-pick') showPane('browser');
-          bridge.sendChat(message);
+          if (!updates.fromApp(message)) bridge.sendChat(message);
         }} layoutWidth={shown === 'split' ? splitChatWidth : undefined} />
       </div>
     </div>

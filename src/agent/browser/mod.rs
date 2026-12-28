@@ -12,7 +12,7 @@ mod session;
 mod tool;
 
 pub use cdp::{Cdp, FollowUp};
-pub use session::{BrowserOptions, BrowserSession, ConsoleEntry, NetworkEntry, Tab, Target, normalize_url, scripts, script, effects_on, click_word, shorten, key_definition, jpeg_size, on_event};
+pub use session::{idle_time, BrowserOptions, BrowserSession, ConsoleEntry, NetworkEntry, Tab, Target, normalize_url, scripts, script, effects_on, click_word, shorten, key_definition, jpeg_size, on_event};
 pub use tool::{BrowserResult, Kind, NAVIGATION_ACTIONS, READ_ACTIONS, action_host, action_kind, active_host_now, describe_call, reserved_port_of, run_action, shared};
 
 // ===== Finding a browser =====
@@ -149,7 +149,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&profile);
         let mut env: Vec<(String, String)> = std::env::vars().collect();
         env.push(("ARZENO_TEST".into(), "1".into()));
-        Some(BrowserSession::new(BrowserOptions { profile_dir: profile, headless: true, env, extra_args: vec!["--disable-gpu".into(), "--no-sandbox".into()] }))
+        Some(BrowserSession::new(BrowserOptions { profile_dir: profile, headless: true, env, extra_args: vec!["--disable-gpu".into(), "--no-sandbox".into()], idle: None }))
     }
 
     #[tokio::test]
@@ -244,6 +244,33 @@ pub(crate) mod tests {
         assert!(unreachable.error.unwrap().contains(&format!("Could not open {url}")), "without a reserved port it is just a page that fails to load");
         let reserved = run_action(&browser, &json!({ "action": "open", "url": url }), &[free]).await;
         assert!(reserved.error.unwrap().starts_with(&format!("Not opened: port {free} on this machine is the Arzeno server")));
+        browser.close().await;
+    }
+
+    #[test]
+    fn only_a_headless_browser_is_closed_when_idle_unless_set_otherwise() {
+        assert_eq!(idle_time(None, true), Some(Duration::from_secs(600)));
+        assert_eq!(idle_time(None, false), None);
+        assert_eq!(idle_time(Some("0"), true), None);
+        assert_eq!(idle_time(Some("3"), false), Some(Duration::from_secs(180)));
+        assert_eq!(idle_time(Some("soon"), true), None);
+    }
+
+    #[tokio::test]
+    async fn an_idle_browser_is_closed_and_its_page_comes_back() {
+        let Some(other) = headless_session("idle") else { return };
+        let browser = BrowserSession::new(BrowserOptions { idle: Some(Duration::from_secs(3)), ..other.options.clone() });
+        let site = test_site().await;
+        assert!(run_action(&browser, &json!({ "action": "open", "url": format!("{site}/second") }), &[]).await.success);
+        assert!(browser.view_state().0);
+        let started = std::time::Instant::now();
+        while browser.view_state().0 && started.elapsed() < Duration::from_secs(30) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        println!("closed after {:?}", started.elapsed());
+        assert!(!browser.view_state().0, "closed for being idle");
+        let again = run_action(&browser, &json!({ "action": "text" }), &[]).await;
+        assert!(again.output.contains("Hello from the second page."), "{:?} {}", again.error, again.output);
         browser.close().await;
     }
 
