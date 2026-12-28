@@ -14,6 +14,10 @@ pub fn context_overflow(error: &ProviderError) -> Option<(Option<u64>, Option<u6
         return None;
     }
     let lower = message.to_lowercase();
+    // A rate limit can also ask for a shorter request; compacting the history would not help it.
+    if ["rate limit", "rate_limit", "ratelimit", "too many requests", "tokens per min"].iter().any(|k| lower.contains(k)) {
+        return None;
+    }
     let says = ["message too long", "prompt is too long", "context length", "context_length", "context window", "context size", "maximum context", "too many tokens", "exceeds the available context", "input is too long", "reduce the length"].iter().any(|k| lower.contains(k));
     if !says {
         return None;

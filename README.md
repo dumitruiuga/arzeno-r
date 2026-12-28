@@ -54,7 +54,8 @@ The UI shows an orange mark and a **Rust** badge next to the name, and the tab i
 - **Specialists.** Lite, Explore, Review, Implement, Test and Web tester modes, plus your own `*.agent.md` files.
 - **Long sessions.** When the context fills up, the conversation is compacted into a structured summary; everything you wrote is kept verbatim.
 - **Rewind, fork, delete.** Go back to before any message and the files change back with it (a checkpoint is taken before each turn in a private git repository outside your project), fork a conversation from a message, or delete one.
-- **Project instructions.** Put your conventions in `AGENTS.md` (or `.arzeno/AGENTS.md`) of a trusted project; Arzeno follows them.
+- **Project instructions.** Put your conventions in `AGENTS.md` (or `.arzeno/AGENTS.md`) of a trusted project; Arzeno follows them. An `AGENTS.md` in a subfolder is read when the agent first works there.
+- **Memory between conversations.** With your approval the agent notes your preferences (`~/.arzeno/memory/USER.md`) and facts about the project; later conversations start with them. It can also search and read earlier conversations of the project.
 - **Skills, MCP and hooks.** `SKILL.md` workflows (installable from the skills.sh catalog), MCP servers whose tools the agent can use, and hook commands around the agent (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`).
 - **A real browser.** The `browser` tool drives Chrome, Edge, Brave or Chromium through the DevTools protocol, in its own profile: open pages and local dev servers, read them, click, type, read console errors and network requests, take screenshots. Opening a page and interacting with a site ask for approval per site.
 - **The web, safely.** `web_fetch` turns a page into text and `web_search` uses DuckDuckGo, SearXNG, Brave or Tavily. A fetch never reaches the server's own network: addresses are checked after DNS, the connection is pinned to them and every redirect is checked again.
@@ -183,7 +184,7 @@ The whole test suite passes on Linux too (Debian, with Chromium and Node): `dock
 **Done**
 - **Server:** auth (first run, setup, login, refresh with reuse detection, logout, password change, throttling), security headers and origin checks, projects (list, create empty or from git, trash, hide, trust), files (tree, read, write with etag, create, rename, delete to trash, raw, upload), zip download, import and extraction with limits against zip bombs, Git panel and access tokens.
 - **Chat** over WebSocket, with the real protocol of the page: conversations saved like the TypeScript server, search, settings, provider test and model list, stop.
-- **Agent:** streaming with retries; tools `read_file`, `write_file`, `edit_file`, `multi_replace_string_in_file`, `glob`, `grep`, `list_directory`, `run_terminal`, `shell_output`, `kill_shell`, `delete_file`, `todo_write`, `ask_user`, `task`, `web_fetch`, `web_search`, `browser`; modes agent, ask and plan; approval cards with diff; repeat and failure guards; context compaction; guidance while it works; undo of a change.
+- **Agent:** streaming with retries; tools `read_file`, `write_file`, `edit_file`, `multi_replace_string_in_file`, `glob`, `grep`, `list_directory`, `run_terminal`, `shell_output`, `kill_shell`, `delete_file`, `memory`, `session_search`, `todo_write`, `ask_user`, `task`, `web_fetch`, `web_search`, `browser`; modes agent, ask and plan; approval cards with diff; repeat and failure guards; context compaction; guidance while it works; undo of a change.
 - **Providers:** OpenAI-compatible, Google Gemini (through its OpenAI-compatible endpoint) and Anthropic (streamed, tools, prompt caching).
 - **Message actions:** delete, fork and rewind.
 

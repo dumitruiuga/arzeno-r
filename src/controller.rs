@@ -877,7 +877,7 @@ impl Inner {
 
     // ===== Running the agent =====
 
-    fn agent_for(&self, conversation: &str) -> Arc<tokio::sync::Mutex<Agent>> {
+    fn agent_for(self: &Arc<Self>, conversation: &str) -> Arc<tokio::sync::Mutex<Agent>> {
         if let Some(agent) = self.agents.lock().unwrap().get(conversation) {
             return agent.clone();
         }
@@ -894,6 +894,7 @@ impl Inner {
             reserved_ports: vec![config.port],
             trusted: (self.ctx.trusted)(&self.name),
             home: Some(config.agent_home.clone()),
+            memory_home: Some(config.server_home.clone()),
             retry_base: Duration::from_secs(2),
             subagent: None,
             web: Default::default(),
@@ -905,6 +906,11 @@ impl Inner {
         let pending = messages.last().is_some_and(|m| m["role"] == "user");
         agent.restore(&messages[..messages.len() - usize::from(pending)]);
         agent.guidance = self.guidance_for(conversation);
+        // Weak: the agent is kept by this controller, so a strong link would keep both alive for good.
+        let (inner, current) = (Arc::downgrade(self), conversation.to_string());
+        agent.set_past_conversations(Arc::new(move || {
+            inner.upgrade().map(|inner| inner.st.lock().unwrap().conversations.iter().filter(|c| c["id"] != current.as_str()).cloned().collect()).unwrap_or_default()
+        }));
         self.lives.lock().unwrap().insert(conversation.to_string(), agent.live.clone());
         let agent = Arc::new(tokio::sync::Mutex::new(agent));
         self.agents.lock().unwrap().insert(conversation.to_string(), agent.clone());
@@ -1065,7 +1071,7 @@ impl Inner {
         }
     }
 
-    async fn compress(&self) {
+    async fn compress(self: &Arc<Self>) {
         let active = self.active_id();
         if self.runs.lock().unwrap().contains_key(&active) {
             return;

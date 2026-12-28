@@ -10,6 +10,8 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// HOME of the processes the agent starts; its tmp folder is the agent's scratchpad.
     pub agent_home: PathBuf,
+    /// The home of the server's own user: the memory files are in its `.arzeno`, where the TypeScript server keeps them.
+    pub server_home: PathBuf,
     pub agent_temp: PathBuf,
     pub host: String,
     pub port: u16,
@@ -124,6 +126,8 @@ pub fn read_server_config() -> ServerConfig {
         ),
         data_dir,
         agent_home,
+        // Node's os.homedir(), which on Windows is USERPROFILE also where a shell has set HOME.
+        server_home: std::env::var_os("USERPROFILE").filter(|v| cfg!(windows) && !v.is_empty()).map(PathBuf::from).unwrap_or_else(home_dir),
         agent_temp: PathBuf::from(
             std::env::var("ARZENO_AGENT_TEMP")
                 .unwrap_or_else(|_| agent_temp_default),
@@ -177,6 +181,7 @@ pub fn test_config(name: &str) -> ServerConfig {
         projects_root: root.join("projects"),
         data_dir: root.join("data"),
         agent_home: root.join("home"),
+        server_home: root.join("server-home"),
         agent_temp: root.join("tmp"),
         host: "127.0.0.1".into(),
         port: 0,

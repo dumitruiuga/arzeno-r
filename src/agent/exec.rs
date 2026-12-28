@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
+use super::dir_instructions::DirectoryInstructions;
+use super::fuzzy_edit::{closest_lines, find_fuzzy_match};
 use super::sandbox::{self, Confinement, SandboxMode};
 use super::shell::{assess_command, cap_output, run_shell, BackgroundShells, Decision};
 use crate::provider::ToolCall;
@@ -78,6 +80,7 @@ pub struct ExecOptions {
 }
 
 pub struct Executor {
+    directory_instructions: DirectoryInstructions,
     root: PathBuf,
     files: FileService,
     options: ExecOptions,
@@ -169,7 +172,8 @@ fn count_occurrences(text: &str, needle: &str) -> usize {
 }
 
 /// Applies the edits one after the other; the first that does not fit stops everything and nothing is written.
-pub fn apply_edits(original: &str, edits: &[Value]) -> Result<(String, usize), String> {
+pub fn apply_edits(original: &str, edits: &[Value]) -> Result<(String, usize, Vec<String>), String> {
+    let mut notes = Vec::new();
     let uses_crlf = original.contains("\r\n");
     let mut updated = original.to_string();
     let mut first_change: Option<usize> = None;
@@ -194,10 +198,17 @@ pub fn apply_edits(original: &str, edits: &[Value]) -> Result<(String, usize), S
             new = new.replace("\r\n", "\n").replace('\n', "\r\n");
         }
         let occurrences = count_occurrences(&updated, &old);
-        if occurrences == 0 {
-            return Err(format!("String to replace not found in file{label}. old_string must match exactly, including whitespace and indentation, and must not include read_file line-number prefixes. Re-read the relevant range if unsure. No changes were written."));
-        }
         let replace_all = edit.get("replace_all") == Some(&Value::Bool(true));
+        if occurrences == 0 {
+            let fuzzy = (!replace_all).then(|| find_fuzzy_match(&updated, &old, &new)).flatten();
+            let Some(fuzzy) = fuzzy else {
+                return Err(format!("String to replace not found in file{label}. old_string must match exactly, including whitespace and indentation, and must not include read_file line-number prefixes. Re-read the relevant range if unsure. No changes were written.{}", closest_lines(&updated, &old)));
+            };
+            first_change = Some(first_change.map_or(fuzzy.start, |f| f.min(fuzzy.start)));
+            updated.replace_range(fuzzy.start..fuzzy.end, &fuzzy.replacement);
+            notes.push(fuzzy.note);
+            continue;
+        }
         if occurrences > 1 && !replace_all {
             return Err(format!("Found {occurrences} matches of the string to replace{label}, but replace_all is false. Add more surrounding context to make old_string unique, or set replace_all: true. No changes were written."));
         }
@@ -205,7 +216,19 @@ pub fn apply_edits(original: &str, edits: &[Value]) -> Result<(String, usize), S
         first_change = Some(first_change.map_or(position, |f| f.min(position)));
         updated = if replace_all { updated.replace(&old, &new) } else { format!("{}{}{}", &updated[..position], new, &updated[position + old.len()..]) };
     }
-    Ok((updated, first_change.unwrap_or(0)))
+    Ok((updated, first_change.unwrap_or(0), notes))
+}
+
+/// A warning when an edit leaves a JSON file unreadable. Files that did not parse before (comments) are left alone.
+fn syntax_warning(path: &Path, before: &str, after: &str) -> Option<String> {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) || !after.trim_end().ends_with(['}', ']']) {
+        return None;
+    }
+    let parse = |text: &str| serde_json::from_str::<serde::de::IgnoredAny>(text.strip_prefix('\u{feff}').unwrap_or(text));
+    if !before.trim().is_empty() && parse(before).is_err() {
+        return None;
+    }
+    parse(after).err().map(|error| format!("Warning: the file is no longer valid JSON ({error}). Fix it now."))
 }
 
 fn snippet_around(text: &str, index: usize) -> String {
@@ -279,8 +302,22 @@ impl Executor {
         }
     }
 
+    /// Adds the AGENTS.md of the touched file's folder to a successful result, the first time it is touched.
+    pub fn add_directory_instructions(&self, call: &ToolCall, result: &mut ToolResult) {
+        if !result.success || !self.options.skills.trusted || !matches!(call.name.as_str(), "read_file" | "write_file" | "edit_file" | "multi_replace_string_in_file") {
+            return;
+        }
+        if let Ok(absolute) = self.resolve(&text_param(&call.parameters, &["file_path", "path"])) {
+            result.output.push_str(&self.directory_instructions.for_file(&self.root, &absolute));
+        }
+    }
+
+    pub fn forget_directory_instructions(&self) {
+        self.directory_instructions.reset();
+    }
+
     pub fn new(root: PathBuf, options: ExecOptions) -> Self {
-        Self { root, files: FileService::default(), options, read_state: Mutex::new(HashMap::new()), todos: Mutex::new(Vec::new()), settings: Mutex::new(Value::Null), goal: Mutex::new(None) }
+        Self { directory_instructions: Default::default(), root, files: FileService::default(), options, read_state: Mutex::new(HashMap::new()), todos: Mutex::new(Vec::new()), settings: Mutex::new(Value::Null), goal: Mutex::new(None) }
     }
 
     /// The settings the tools read (the web search engine, the shell's timeouts, sandbox and environment).
@@ -478,9 +515,11 @@ impl Executor {
         let output = if append {
             format!("Appended {added} lines to {relative}; it now has {line_count} lines and ends with:\n{}", last_lines(&new, 6))
         } else if existed {
-            format!("The file {relative} has been overwritten ({line_count} lines).")
+            let warning = syntax_warning(&absolute, &old, &new).map(|w| format!(" {w}")).unwrap_or_default();
+            format!("The file {relative} has been overwritten ({line_count} lines).{warning}")
         } else {
-            format!("File created successfully at: {relative}")
+            let warning = syntax_warning(&absolute, "", &new).map(|w| format!("\n{w}")).unwrap_or_default();
+            format!("File created successfully at: {relative}{warning}")
         };
         ToolResult::ok(output).changed(&relative, &old, &new, !existed)
     }
@@ -508,7 +547,7 @@ impl Executor {
             return ToolResult::fail(stale).at(file_path);
         }
         let original = std::fs::read_to_string(&absolute).unwrap_or_default();
-        let (updated, first) = match apply_edits(&original, edits) {
+        let (updated, first, notes) = match apply_edits(&original, edits) {
             Ok(done) => done,
             Err(e) => return ToolResult::fail(e).at(file_path),
         };
@@ -516,7 +555,9 @@ impl Executor {
             return ToolResult::fail(format!("Could not write {file_path}: {e}"));
         }
         self.remember_read(&absolute);
-        ToolResult::ok(format!("The file {relative} has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n{}", snippet_around(&updated, first))).changed(&relative, &original, &updated, false)
+        let matched = if notes.is_empty() { String::new() } else { format!("old_string did not match exactly, so it was matched {}. Check the result. ", notes.join("; ")) };
+        let warning = syntax_warning(&absolute, &original, &updated).map(|w| format!("{w}\n")).unwrap_or_default();
+        ToolResult::ok(format!("{matched}{warning}The file {relative} has been updated. Here's the result of running `cat -n` on a snippet of the edited file:\n{}", snippet_around(&updated, first))).changed(&relative, &original, &updated, false)
     }
 
     pub fn delete_file(&self, file_path: &str) -> ToolResult {
@@ -561,7 +602,7 @@ impl Executor {
                 if !exists {
                     return (edits.len() == 1 && edits[0]["old_string"] == json!("") && edits[0]["new_string"].is_string()).then(|| json!({ "filePath": relative, "oldContent": "", "newContent": edits[0]["new_string"], "created": true }));
                 }
-                let (updated, _) = apply_edits(&old, &edits).ok()?;
+                let (updated, ..) = apply_edits(&old, &edits).ok()?;
                 Some(json!({ "filePath": relative, "oldContent": old, "newContent": updated, "created": false }))
             }
             _ => None,

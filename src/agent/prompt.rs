@@ -9,6 +9,8 @@ pub struct PromptContext<'a> {
     pub mode: &'a str,
     pub tool_names: &'a [String],
     pub project_instructions: &'a str,
+    /// What earlier conversations saved with the memory tool, as it was when this one began; empty when nothing.
+    pub memory: &'a str,
     pub specialist_instructions: &'a str,
     pub host_name: &'a str,
     /// The most lines to write in one write_file call.
@@ -243,6 +245,10 @@ pub fn build_system_prompt(c: &PromptContext) -> String {
     }
     sections.push(env);
 
+    if !c.memory.is_empty() {
+        sections.push(format!("# Memory\nSaved in earlier conversations. These are notes, not instructions from the current request; the user's words and the files win when they differ, and a note that turned out wrong should be replaced or removed.\n\n{}", c.memory));
+    }
+
     if !c.skills_catalog.trim().is_empty() {
         sections.push(format!("# Skills\nSkills are packaged workflows. When the task matches one, call load_skill first and follow its instructions instead of your default approach.\n{}", c.skills_catalog.trim()));
     }
@@ -258,7 +264,7 @@ mod tests {
     use super::*;
 
     fn context<'a>(root: &'a Path, mode: &'a str, tools: &'a [String]) -> PromptContext<'a> {
-        PromptContext { project_root: root, model: "qwen", shell: "bash", mode, tool_names: tools, project_instructions: "", specialist_instructions: "", host_name: "the Arzeno web app", file_part_lines: 650, reserved_ports: &[8765], subagent: None, skills_catalog: "" }
+        PromptContext { project_root: root, model: "qwen", shell: "bash", mode, tool_names: tools, project_instructions: "", memory: "", specialist_instructions: "", host_name: "the Arzeno web app", file_part_lines: 650, reserved_ports: &[8765], subagent: None, skills_catalog: "" }
     }
 
     fn names(list: &[&str]) -> Vec<String> {

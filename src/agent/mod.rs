@@ -1,20 +1,28 @@
 //! The agent: model → tool calls → results → model, until the model answers without a tool.
 
+pub mod announcement;
 pub mod attachments;
 pub mod browser;
 pub mod compaction;
 pub mod context;
+pub mod dir_instructions;
 pub mod exec;
+pub mod fuzzy_edit;
 pub mod hooks;
 pub mod host;
+pub mod json_repair;
 pub mod mcp;
+pub mod memory;
 pub mod model_window;
 pub mod output;
 pub mod overflow;
+pub mod partial_writes;
 pub mod prompt;
 pub mod redact;
+pub mod reread;
 pub mod run;
 pub mod sandbox;
+pub mod session_search;
 pub mod shell;
 pub mod skills;
 pub mod snapshots;
@@ -57,7 +65,7 @@ fn catalog() -> &'static Catalog {
 
 /// Reading and searching only.
 const ASK_MODE_TOOLS: &[&str] = &["read_file", "glob", "grep", "list_directory"];
-const READ_ONLY_MODE_TOOLS: &[&str] = &["read_file", "glob", "grep", "list_directory", "list_skills", "load_skill", "search_skills", "todo_write", "ask_user", "task", "web_fetch", "web_search", "browser"];
+const READ_ONLY_MODE_TOOLS: &[&str] = &["read_file", "glob", "grep", "list_directory", "session_search", "list_skills", "load_skill", "search_skills", "todo_write", "ask_user", "task", "web_fetch", "web_search", "browser"];
 
 /// A sub-agent: it only searches (explore) or also edits and runs commands (general-purpose).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +94,7 @@ pub fn subagent_tools(kind: SubagentType) -> Vec<Value> {
     let catalog = catalog();
     match kind {
         SubagentType::Explore => catalog.tools.iter().filter(|t| catalog.explore_tools.iter().any(|n| t["name"] == n.as_str())).cloned().collect(),
-        SubagentType::GeneralPurpose => catalog.tools.iter().filter(|t| !["task", "todo_write", "ask_user", "install_skill", "search_skills", "goal"].contains(&t["name"].as_str().unwrap_or(""))).cloned().collect(),
+        SubagentType::GeneralPurpose => catalog.tools.iter().filter(|t| !["task", "todo_write", "ask_user", "install_skill", "search_skills", "goal", "memory", "session_search"].contains(&t["name"].as_str().unwrap_or(""))).cloned().collect(),
     }
 }
 
@@ -229,6 +237,12 @@ pub fn describe_call(call: &ToolCall) -> String {
         "edit_file" => format!("Edit {}{}", text("file_path"), if p["replace_all"] == json!(true) { " (replace all)" } else { "" }),
         "multi_replace_string_in_file" => format!("Apply {} edits to {}", p["edits"].as_array().map(Vec::len).unwrap_or(0), text("file_path")),
         "delete_file" => format!("Delete {}", text("file_path")),
+        "memory" => format!(
+            "{} ({}):\n{}",
+            match p["action"].as_str() { Some("remove") => "Forget", Some("replace") => "Change a memory", _ => "Remember" },
+            if p["target"] == "user" { "about you, all projects" } else { "this project" },
+            if p["action"] == "remove" { text("old_text") } else { text("content") }
+        ),
         "web_fetch" => format!("Fetch {}", text("url")),
         "browser" => browser::describe_call(p, &browser::active_host_now()),
         "web_search" => format!("Search the web: {}", text("query")),
@@ -257,6 +271,7 @@ pub fn approval_scope(call: &ToolCall) -> Option<(String, String)> {
                 _ => (format!("browser-interact:{host}"), format!("clicks and typing on {host}")),
             })
         }
+        "memory" => Some(("memory".into(), "saving to memory".into())),
         "web_search" => Some(("web_search".into(), "web searches".into())),
         "web_fetch" => reqwest::Url::parse(call.parameters["url"].as_str().unwrap_or("")).ok().and_then(|u| u.host_str().map(|h| (format!("fetch:{h}"), format!("fetches from {h}")))),
         "run_terminal" => {

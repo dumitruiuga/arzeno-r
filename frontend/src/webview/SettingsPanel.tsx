@@ -4,6 +4,7 @@ import { IconX } from './Icons';
 import { ConfirmModal, ConfirmRequest } from './ConfirmModal';
 import { DEFAULT_REDACTION, REDACTION_CATEGORIES, RedactionCategory, RedactionConfig } from '../types/settings';
 import { guessVisionFromName, InstalledItem, StoreItem, AppSettings, ProviderConfig, McpServerConfig, PermissionRule, ProviderType, ReasoningMode, SandboxMode, UpdateInfo, WebSearchConfig, WebSearchProvider } from '../types';
+import { NumberField } from './NumberField';
 
 type SettingsData = AppSettings;
 
@@ -753,39 +754,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
         )}
         <label className="text-xs block">
           {t('settings.maxIterations')}
-          <input
-            type="number"
-            className="settings-field"
-            min="1"
-            max="160"
-            value={settings.maxIterations}
-            onChange={(e) =>
-              setSettings((prev) => ({
-                ...prev,
-                maxIterations: Math.min(160, Math.max(1, parseInt(e.target.value, 10) || 160))
-              }))
-            }
-          />
+          <NumberField min={1} max={settings.marathonMode ? 1000 : 160} value={settings.maxIterations} onChange={(value) => setSettings((prev) => ({ ...prev, maxIterations: value }))} />
         </label>
 
         <label className="text-xs block">
           {t('settings.timeout')}
-          <input
-            type="number"
-            className="settings-field"
-            value={settings.timeoutSeconds}
-            onChange={(e) =>
-              setSettings((prev) => ({
-                ...prev,
-                timeoutSeconds: parseInt(e.target.value, 10) || 30
-              }))
-            }
-          />
+          <NumberField min={1} max={86400} value={settings.timeoutSeconds} onChange={(value) => setSettings((prev) => ({ ...prev, timeoutSeconds: value }))} />
         </label>
 
         <label className="text-xs block">
           {t('settings.toolTimeout')}
-          <input type="number" className="settings-field" min="0" max="86400" value={settings.toolTimeoutSeconds ?? 600} onChange={(e) => setSettings((prev) => ({ ...prev, toolTimeoutSeconds: Math.min(86400, Math.max(0, parseInt(e.target.value, 10) || 0)) }))} />
+          <NumberField min={0} max={86400} value={settings.toolTimeoutSeconds ?? 600} onChange={(value) => setSettings((prev) => ({ ...prev, toolTimeoutSeconds: value }))} />
           <small className="setting-hint setting-hint-block">{t('settings.toolTimeoutHint')}</small>
         </label>
 
@@ -821,19 +800,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
           <div className="settings-group-title"><strong>{t('settings.groupContext')}</strong><small>{t('settings.groupContextHint')}</small></div>
         <label className="text-xs block">
           {t('settings.fallbackContext')}
-          <input
-            type="number"
-            className="settings-field"
-            min="4"
-            max="2000"
-            value={settings.maxContextK}
-            onChange={(e) =>
-              setSettings((prev) => ({
-                ...prev,
-                maxContextK: Math.min(2000, Math.max(4, parseInt(e.target.value, 10) || 120))
-              }))
-            }
-          />
+          <NumberField min={4} max={2000} value={settings.maxContextK} onChange={(value) => setSettings((prev) => ({ ...prev, maxContextK: value }))} />
         </label>
 
         <label className="text-xs flex items-center space-x-2 cursor-pointer">
@@ -853,30 +820,18 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
 
         <label className="text-xs block">
           {t('settings.keepRecentMessages')}
-          <input type="number" className="settings-field" min="2" max="64" value={settings.keepRecentMessages ?? 8} onChange={(e) => setSettings((prev) => ({ ...prev, keepRecentMessages: Math.min(64, Math.max(2, parseInt(e.target.value, 10) || 8)) }))} />
+          <NumberField min={2} max={64} value={settings.keepRecentMessages ?? 8} onChange={(value) => setSettings((prev) => ({ ...prev, keepRecentMessages: value }))} />
           <small className="setting-hint setting-hint-block">{t('settings.keepRecentMessagesHint')}</small>
         </label>
 
         <label className="text-xs block">
           {t('settings.compactContext')}
-          <input
-            type="number"
-            className="settings-field"
-            min="50"
-            max="95"
-            value={Math.round(settings.contextCompactionThreshold * 100)}
-            onChange={(e) =>
-              setSettings((prev) => ({
-                ...prev,
-                contextCompactionThreshold: Math.min(0.95, Math.max(0.5, (parseInt(e.target.value, 10) || 75) / 100))
-              }))
-            }
-          />
+          <NumberField min={50} max={95} value={Math.round(settings.contextCompactionThreshold * 100)} onChange={(value) => setSettings((prev) => ({ ...prev, contextCompactionThreshold: value / 100 }))} />
         </label>
 
         <label className="text-xs block">
           {t('settings.spillThreshold')}
-          <input type="number" className="settings-field" min="0" max="1000000" value={settings.spillThresholdChars ?? 30000} onChange={(e) => setSettings((prev) => ({ ...prev, spillThresholdChars: Math.min(1000000, Math.max(0, parseInt(e.target.value, 10) || 0)) }))} />
+          <NumberField min={0} max={1000000} value={settings.spillThresholdChars ?? 30000} onChange={(value) => setSettings((prev) => ({ ...prev, spillThresholdChars: value }))} />
           <small className="setting-hint setting-hint-block">{t('settings.spillThresholdHint')}</small>
         </label>
 

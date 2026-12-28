@@ -3,15 +3,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use super::announcement::is_announcement_only;
 use super::compaction;
+use super::memory::MemoryStore;
+use super::partial_writes::{count_escaped_lines, describe_kept_part, describe_length_cut, describe_salvaged_write, detect_runaway_reasoning, part_stop_lines_for, runaway_reasoning_limit, PartWriteTracker, Runaway, SalvagedWrite};
 use super::redact::Redactor;
+use super::reread::RereadGuard;
 pub use super::context::{build_user_content, message_tokens, prepare_images, LiveContext};
 pub use super::exec::{format_todos, Executor, ToolResult};
 pub use super::host::{Approval, ApprovalMeta, Host};
@@ -27,10 +31,13 @@ const TOOL_RESULT_CHAR_LIMIT: usize = 100_000;
 /// The prefix of a repeated-call result, so the loop can tell a repeat from a real failure.
 const REPEATED_CALL_PREFIX: &str = "This exact ";
 /// Tools that change nothing: running them between two identical shell commands does not make the second one new.
-const STATE_PRESERVING_TOOLS: [&str; 12] = ["read_file", "glob", "grep", "list_directory", "list_skills", "load_skill", "search_skills", "todo_write", "web_fetch", "web_search", "lsp", "shell_output"];
+const STATE_PRESERVING_TOOLS: [&str; 14] = ["read_file", "glob", "grep", "list_directory", "session_search", "memory", "list_skills", "load_skill", "search_skills", "todo_write", "web_fetch", "web_search", "lsp", "shell_output"];
 
 /// Tools whose output is terminal text, where colour codes, progress redraws and repeated lines carry no information.
 const COMPACTED_TOOLS: [&str; 3] = ["run_terminal", "shell_output", "terminal"];
+
+/// This project's earlier conversations (without the current one), for session_search.
+pub type PastConversations = Arc<dyn Fn() -> Vec<Value> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AgentOptions {
@@ -40,6 +47,8 @@ pub struct AgentOptions {
     pub reserved_ports: Vec<u16>,
     pub trusted: bool,
     pub home: Option<PathBuf>,
+    /// Where the memory files are (`.arzeno` in it): the home of the server's own user, as the TypeScript server has it.
+    pub memory_home: Option<PathBuf>,
     pub retry_base: Duration,
     /// Set for a sub-agent launched by the task tool.
     pub subagent: Option<SubagentType>,
@@ -65,6 +74,10 @@ pub struct Agent {
     /// MCP tools (with a "deferred" flag) and the bridge that runs them.
     additional: Vec<Value>,
     mcp: Option<Arc<super::mcp::McpBridge>>,
+    /// None where there are no saved conversations (sub-agents, tests): session_search is then not offered.
+    past_conversations: Option<PastConversations>,
+    /// Read once: rewriting the system prompt after a save would throw away the model's prompt cache.
+    memory_snapshot: OnceLock<String>,
     /// Hidden tools the model found with tool_search.
     found_deferred: Mutex<HashSet<String>>,
     /// The context window the model server said it really has, when that is smaller than the one in the settings.
@@ -77,6 +90,9 @@ pub struct Agent {
     /// Hides secrets from the model. One for the conversation and its sub-agents, so a value keeps its placeholder
     /// (and the server its prompt cache); built again only when the endpoint or the redaction settings change.
     redactor: Arc<Mutex<Option<(String, Arc<Redactor>)>>>,
+    /// Writes cut off part way, kept until the model continues them.
+    part_writes: PartWriteTracker,
+    rereads: RereadGuard,
 }
 
 /// Added after the finished conversation to ask for the (at most two) most likely next requests.
@@ -117,6 +133,14 @@ async fn complete_masked(redactor: Option<&Redactor>, client: &reqwest::Client, 
 const MAX_UNREADABLE_REPLIES: u32 = 3;
 const PART_SUMMARY_TOKENS: u64 = 1_500;
 const SMALL_PART_LINES: usize = 150;
+/// Reminders sent when the model only announces its next step instead of calling a tool.
+const MAX_ANNOUNCEMENT_NUDGES: u32 = 2;
+
+enum Reply {
+    Done(Completion),
+    /// The reply was stopped because its reasoning ran away; the reason, for the model and the user.
+    Runaway(String),
+}
 
 /// llama.cpp refuses a whole reply whose tool call (or template syntax) its parser cannot read.
 fn unreadable_output(error: &ProviderError) -> bool {
@@ -162,7 +186,7 @@ impl NextPrompt {
 impl Agent {
     pub fn new(root: PathBuf, settings: Value, options: AgentOptions, shells: super::shell::BackgroundShells) -> Self {
         let exec_options = super::exec::ExecOptions { env: options.env.clone(), shell_owner: options.shell_owner.clone(), shells: shells.clone(), web: options.web.clone(), skills: super::exec::SkillsConfig { trusted: options.trusted, home: options.home.clone(), store: options.store.clone() } };
-        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), state_generation: 0, guidance: Arc::default(), additional: Vec::new(), mcp: None, found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default(), settled: None, redactor: Arc::default() };
+        let agent = Self { settings, shells, executor: Arc::new(Executor::new(root, exec_options)), options, client: reqwest::Client::new(), history: Vec::new(), call_counts: HashMap::new(), state_generation: 0, guidance: Arc::default(), additional: Vec::new(), mcp: None, past_conversations: None, memory_snapshot: OnceLock::new(), found_deferred: Mutex::new(HashSet::new()), learned_window: None, live: Arc::default(), settled: None, part_writes: Default::default(), rereads: Default::default(), redactor: Arc::default() };
         agent.executor.set_settings(agent.settings.clone());
         agent
     }
@@ -171,6 +195,21 @@ impl Agent {
     pub fn set_mcp(&mut self, bridge: Option<Arc<super::mcp::McpBridge>>) {
         self.additional = bridge.as_ref().map(|b| b.tools()).unwrap_or_default();
         self.mcp = bridge;
+    }
+
+    pub fn set_past_conversations(&mut self, source: PastConversations) {
+        self.past_conversations = Some(source);
+    }
+
+    fn memory_store(&self) -> Option<MemoryStore> {
+        self.options.memory_home.as_deref().map(|home| MemoryStore::new(self.executor.root(), home))
+    }
+
+    fn memory(&self) -> &str {
+        if self.options.subagent.is_some() {
+            return "";
+        }
+        self.memory_snapshot.get_or_init(|| self.memory_store().map(|s| s.snapshot()).unwrap_or_default())
     }
 
     fn is_found(&self, name: &str) -> bool {
@@ -190,6 +229,7 @@ impl Agent {
             Some(kind) => subagent_tools(kind),
             None => tools_for_mode(mode, true),
         };
+        tools.retain(|t| (t["name"] != "session_search" || self.past_conversations.is_some()) && (t["name"] != "memory" || self.options.memory_home.is_some()));
         let default_mode = sub.is_none() && !matches!(mode, "ask" | "plan" | "builtin:explore" | "builtin:review" | "builtin:test" | "builtin:webtest" | "builtin:lite");
         if !default_mode && sub != Some(SubagentType::GeneralPurpose) {
             return tools;
@@ -349,9 +389,9 @@ impl Agent {
             Some(prefix) => self.summary_in_place(&provider, prefix, window, summary_tokens, cancel, progress).await?,
             None => None,
         };
-        let text = match cached {
-            Some(text) => text,
-            None => {
+        let written: Result<String, String> = match cached {
+            Some(text) => Ok(text),
+            None => async {
         let mut parts = compaction::parts(&self.history, budget);
         // A long conversation is summarized part by part, then the partial summaries are summarized together.
         if parts.len() > 1 {
@@ -366,8 +406,18 @@ impl Agent {
             parts = vec![notes.join("\n\n")];
         }
         let source = parts.pop().unwrap_or_default();
-        self.summary_of(&provider, &source, summary_tokens, cancel, progress).await?
+        self.summary_of(&provider, &source, summary_tokens, cancel, progress).await
             }
+            .await,
+        };
+        let text = match written {
+            Ok(text) => text,
+            // A conversation that fills the window must get smaller even without a summary, or nothing can be sent in it again.
+            Err(error) if !cancel.is_cancelled() && self.history.iter().map(message_tokens).sum::<u64>() > budget / 2 => {
+                progress(&format!("The model could not summarize the conversation ({error}) Only its end and your messages are kept."), false);
+                compaction::transcript_tail(&self.history, budget)
+            }
+            Err(error) => return Err(error),
         };
         let replaced = vec![json!({ "role": "user", "content": compaction::replacement(&text, &self.history, &self.executor.todos(), budget) })];
         let total = |h: &[Value]| h.iter().map(message_tokens).sum::<u64>();
@@ -376,6 +426,7 @@ impl Agent {
         }
         self.history = replaced;
         self.call_counts.clear();
+        self.executor.forget_directory_instructions();
         self.publish_history();
         Ok(Some(text))
     }
@@ -400,7 +451,8 @@ impl Agent {
             tools,
             temperature: self.settings["temperature"].as_f64(),
             max_tokens: Some(room),
-            reasoning: self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string),
+            // Thinking about a summary only fills the context that is being freed.
+            reasoning: Some("off".into()),
         };
         let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
         let redactor = self.redactor(provider);
@@ -414,8 +466,8 @@ impl Agent {
             _ => {}
         };
         match complete_masked(redactor.as_deref(), &self.client, provider, &request, stream, idle, cancel, &mut show).await {
-            Ok(done) if done.tool_calls.is_empty() && !matches!(done.stop_reason.as_str(), "length" | "max_tokens") && done.content.trim().len() >= 400 => {
-                let text = done.content.trim().to_string();
+            Ok(done) if done.tool_calls.is_empty() && !matches!(done.stop_reason.as_str(), "length" | "max_tokens") && compaction::strip_thinking(&done.content).len() >= 400 => {
+                let text = compaction::strip_thinking(&done.content);
                 progress(&text, false);
                 Ok(Some(text))
             }
@@ -433,7 +485,10 @@ impl Agent {
         let mut failure = String::new();
         // One retry with twice the room: a busy server or a cut-off answer should not end it.
         for attempt in 1..=2u64 {
-            let request = compaction::request(source, (summary_tokens * attempt).min(32_000));
+            // Never more than is left of the window beside the text to summarize: the server would refuse the request.
+            let window = self.learned_window.map(|l| l.min(context_window(&self.settings))).unwrap_or_else(|| context_window(&self.settings));
+            let room = window.saturating_sub(estimate_tokens(source) + 1500).max(1000);
+            let request = compaction::request(source, (summary_tokens * attempt).min(32_000).min(room));
             // Shown while it is written, like a reply, so a slow model is seen working.
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut show = |delta: Delta| match delta {
@@ -445,7 +500,8 @@ impl Agent {
             };
             match complete_masked(redactor.as_deref(), &self.client, provider, &request, stream, idle, cancel, &mut show).await {
                 Ok(done) => {
-                    let text = done.content.trim();
+                    let stripped = compaction::strip_thinking(&done.content);
+                    let text = stripped.as_str();
                     if matches!(done.stop_reason.as_str(), "length" | "max_tokens") {
                         failure = "the summary was cut off by the output limit.".into();
                     } else if text.is_empty() || (source.len() > 6000 && text.len() < 400) {
@@ -487,6 +543,7 @@ impl Agent {
             dropped += 1;
         }
         if dropped > 0 {
+            self.executor.forget_directory_instructions();
             self.history.insert(1, json!({ "role": "user", "content": "<system-reminder>Earlier steps of this conversation were removed to save context. Continue from the messages below.</system-reminder>" }));
         }
         (dropped > 0).then(|| format!("Context compacted: {dropped} older messages dropped."))
@@ -550,6 +607,7 @@ impl Agent {
 
     async fn run_inner(&mut self, prompt: &str, mode: &str, attachments: &[Value], specialist: &str, host: &dyn Host, cancel: &CancellationToken) {
         self.settled = None;
+        self.rereads.reset();
         self.call_counts.clear();
         self.state_generation = 0;
         self.history.push(json!({ "role": "user", "content": build_user_content(prompt, attachments) }));
@@ -590,6 +648,9 @@ impl Agent {
         let mut forced_retried = false;
         let mut last_prompt: (String, Vec<Value>);
         let mut repeat_strikes = 0u32;
+        let mut announcement_nudges = 0u32;
+        // Set after a reply was lost to long reasoning: the next request asks the model not to think.
+        let mut next_reasoning: Option<String> = None;
         host.status("thinking");
 
         let mut step = 0usize;
@@ -680,7 +741,7 @@ impl Agent {
                 tools: if drop_tools { Vec::new() } else { tools.clone() },
                 temperature: self.settings["temperature"].as_f64(),
                 max_tokens: Some(output_budget),
-                reasoning: self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string),
+                reasoning: next_reasoning.take().or_else(|| self.settings["reasoning"].as_str().filter(|r| *r != "auto").map(str::to_string)),
             };
             if self.options.subagent.is_none() {
                 let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -697,7 +758,14 @@ impl Agent {
             last_prompt = (system.clone(), request.tools.clone());
             host.status("thinking");
             let completion = match self.request_model(&request, host, cancel).await {
-                Ok(done) => done,
+                Ok(Reply::Done(done)) => done,
+                Ok(Reply::Runaway(reason)) => {
+                    host.thinking(&format!("Stopped the model's reasoning: {reason}. Asking again with reasoning turned off."), false);
+                    self.history.push(json!({ "role": "user", "content": format!("<system-reminder>Your previous reply was stopped because {reason}; that reasoning was discarded and nothing was done. Think only briefly. Do not draft code or file contents in your reasoning: write them directly as the arguments of the tool call (write_file, edit_file). For a large file, write the first part with write_file, then each next part with write_file and append: true, one part per call.</system-reminder>") }));
+                    next_reasoning = Some("off".into());
+                    step = step.saturating_sub(1);
+                    continue;
+                }
                 Err(ProviderError::Cancelled) => return Self::stopped(host),
                 // The server refused the request as too long: squeeze the conversation (compact it, then cut the
                 // biggest messages) and send it again, up to a few rounds, each one tighter.
@@ -735,6 +803,7 @@ impl Agent {
             };
             host.tool_progress(None);
             let mut completion = completion;
+            completion.tool_calls.iter_mut().for_each(|call| super::json_repair::repair_tool_call(call, &offered));
             // A server that reports no usage still gets a prompt size, marked as an estimate.
             if let Some(metrics) = completion.metrics.as_mut() {
                 if let Some(real) = metrics["promptTokens"].as_u64().filter(|n| *n > 0) {
@@ -764,6 +833,57 @@ impl Agent {
                 host.agent_message(&completion.content, false, completion.metrics.as_ref());
             }
 
+            // The reply hit the output limit: a tool call it was writing is cut off and must not run with half its
+            // arguments, and a reply that spent the whole limit thinking has nothing to show.
+            let mut length_note = String::new();
+            let mut length_give_up = String::new();
+            let mut salvage: Option<SalvagedWrite> = None;
+            if completion.stop_reason == "length" && !forcing {
+                let max_tokens = output_budget;
+                let (cut, whole): (Vec<ToolCall>, Vec<ToolCall>) = std::mem::take(&mut completion.tool_calls).into_iter().partition(|c| c.invalid_arguments);
+                completion.tool_calls = whole;
+                // A write_file cut off part way still holds good content: save the complete lines and have the model
+                // append the rest.
+                let part_cut = completion.part_cut_at_lines;
+                salvage = self.part_writes.salvage_cut_write(&cut, max_tokens, part_cut);
+                completion.tool_calls.extend(salvage.as_ref().map(|s| s.call.clone()));
+                let kept = if salvage.is_some() { None } else { self.part_writes.keep_pathless_part(&cut, max_tokens, part_cut) };
+                let answered = !completion.content.trim().is_empty() || !completion.tool_calls.is_empty();
+                let limit = file_part_lines(max_tokens);
+                let stopped = match part_cut {
+                    Some(lines) => format!("Stopped the reply after {lines} lines of one write_file part (asked for at most ~{limit} per call)"),
+                    None => format!("The reply hit the output limit ({max_tokens} tokens)"),
+                };
+                if let Some(kept) = kept {
+                    length_recoveries = 0;
+                    length_note = describe_kept_part(&kept);
+                    host.thinking(&format!("{stopped} while writing a file, before the model gave its path; keeping the {} complete lines written so far and asking the model to continue that file.", kept.lines), false);
+                } else if let Some(salvage) = &salvage {
+                    // Real progress, so it does not count towards giving up.
+                    length_recoveries = 0;
+                    host.thinking(&format!("{stopped} while writing {}; saving the {} complete lines written so far and asking the model to continue the file from there.", salvage.file_path, salvage.lines), false);
+                } else if length_recoveries >= max_length_recoveries(&self.settings) {
+                    length_give_up = format!("The model's reply was cut off at the output limit ({max_tokens} tokens) {} times in a row, so the run stopped. Lower the reasoning level in Settings (Reasoning: low or off), give the model a larger context window (the output limit is a quarter of it), or ask for the work in smaller steps.", length_recoveries + 1);
+                    completion.tool_calls.clear();
+                } else {
+                    length_recoveries += 1;
+                    length_note = describe_length_cut(max_tokens, &cut, answered, completion.reasoning.chars().count(), part_cut);
+                    let thought = if !cut.is_empty() {
+                        let names: Vec<&str> = cut.iter().map(|c| c.name.as_str()).collect();
+                        format!("{stopped} while writing {}; the cut-off call was not run. Asking the model to write it in smaller parts.", names.join(", "))
+                    } else if answered {
+                        format!("The reply hit the output limit ({max_tokens} tokens); asking the model to continue.")
+                    } else {
+                        // The whole limit went to thinking: the next request asks the model not to think.
+                        next_reasoning = Some("off".into());
+                        format!("The reply hit the output limit ({max_tokens} tokens) while thinking, before any answer or tool call; asking again with reasoning turned off.")
+                    };
+                    host.thinking(&thought, false);
+                }
+            } else if !completion.tool_calls.is_empty() {
+                length_recoveries = 0;
+            }
+
             let mut assistant = json!({ "role": "assistant", "content": completion.content });
             if !completion.tool_calls.is_empty() && !forcing {
                 assistant["tool_calls"] = Value::Array(
@@ -773,6 +893,19 @@ impl Agent {
             let has_calls = assistant["tool_calls"].is_array();
             if has_calls || !completion.content.is_empty() {
                 self.history.push(assistant);
+            }
+
+            if !length_give_up.is_empty() {
+                match self.history.last_mut().filter(|m| m["role"] == "assistant" && !completion.content.is_empty()) {
+                    Some(last) => last["content"] = json!(format!("{}\n\n{length_give_up}", completion.content)),
+                    None => self.history.push(json!({ "role": "assistant", "content": length_give_up })),
+                }
+                host.agent_message(&length_give_up, false, None);
+                break;
+            }
+            if !has_calls && !length_note.is_empty() {
+                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{length_note}</system-reminder>") }));
+                continue;
             }
 
             if !has_calls {
@@ -799,10 +932,17 @@ impl Agent {
                     self.history.push(json!({ "role": "user", "content": "<system-reminder>Your last reply was empty. Continue the task, or give the final answer.</system-reminder>" }));
                     continue;
                 }
-                if completion.stop_reason == "length" && length_recoveries < max_length_recoveries(&self.settings) {
-                    length_recoveries += 1;
-                    self.history.push(json!({ "role": "user", "content": "<system-reminder>Your reply was cut off at the output limit. Continue exactly where it stopped, in shorter pieces.</system-reminder>" }));
-                    continue;
+                // The model described its next step but called no tool, so nothing happened. Local models do this often;
+                // without a reminder the run would end right there.
+                if !tools.is_empty() && is_announcement_only(&completion.content) {
+                    if announcement_nudges < MAX_ANNOUNCEMENT_NUDGES {
+                        announcement_nudges += 1;
+                        host.thinking("The model announced its next step without calling a tool; reminding it to call the tool.", false);
+                        self.history.push(json!({ "role": "user", "content": "<system-reminder>You described your next step but did not call any tool, so nothing was done. If more work is needed, call the tool(s) now, in this response. If the task is complete, give your final answer instead.</system-reminder>" }));
+                        continue;
+                    }
+                    host.agent_message(&format!("The model said what it would do next but did not call any tool, even after {announcement_nudges} reminders, so the run stopped. The model may not support tool calling on this server. Check that the model supports tools (Ollama: a model tagged \"tools\"; llama.cpp: start the server with --jinja; LM Studio: a model with tool use), or try another model."), false, None);
+                    break;
                 }
                 // A Stop hook may send the agent back to work (exit code 2); twice at most.
                 if self.options.subagent.is_none() && stop_hook_runs < 2 && !super::hooks::hooks_for(&self.settings["hooks"], "Stop", None).is_empty() {
@@ -831,8 +971,13 @@ impl Agent {
                 break;
             }
 
-            let cut_off = completion.stop_reason == "length";
             let mut calls = completion.tool_calls;
+            for call in &mut calls {
+                if let Some(note) = self.part_writes.merge_pending_part(call) {
+                    host.thinking(&note, false);
+                }
+            }
+            let mut salvage_saved = false;
             let tool_limit = max_tool_calls_per_response(&self.settings) as usize;
             // Every call of the reply needs a result, also the ones past the limit: servers refuse the history otherwise.
             let skipped = calls.split_off(tool_limit.min(calls.len()));
@@ -858,11 +1003,13 @@ impl Agent {
                 let mut contents: Vec<(String, String)> = Vec::new();
                 let mut read_only_ids: HashSet<String> = HashSet::new();
                 let mut results: Vec<(ToolCall, ToolResult)> = Vec::new();
-                let group_results = self.run_group(group, &mode, &offered, cut_off, host, cancel).await;
+                let group_results = self.run_group(group, &mode, &offered, host, cancel).await;
                 // A round where every call was a repeat: count the strike, otherwise reset it.
                 let only_repeats = !group_results.is_empty() && group_results.iter().all(|(_, r)| !r.success && r.error.as_deref().unwrap_or("").starts_with(REPEATED_CALL_PREFIX));
                 repeat_strikes = if only_repeats { repeat_strikes + 1 } else { 0 };
                 for (call, result) in &group_results {
+                    self.rereads.track(call, result.success, |path| self.executor.resolve(path));
+                    salvage_saved |= result.success && salvage.as_ref().is_some_and(|s| s.call.id == call.id);
                     round_images.extend(result.images.iter().cloned());
                     if result.success {
                         failures = 0;
@@ -919,6 +1066,23 @@ impl Agent {
                 }
                 self.history.push(json!({ "role": "user", "content": parts }));
             }
+            if let Some(salvage) = salvage {
+                let note = if salvage_saved {
+                    describe_salvaged_write(&salvage)
+                } else {
+                    describe_length_cut(salvage.max_tokens, std::slice::from_ref(&salvage.call), true, 0, salvage.part_cut)
+                };
+                if salvage_saved {
+                    self.part_writes.salvaged_files.insert(salvage.file_path);
+                }
+                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{note}</system-reminder>") }));
+            } else if !length_note.is_empty() {
+                self.history.push(json!({ "role": "user", "content": format!("<system-reminder>{length_note}</system-reminder>") }));
+            }
+            if !self.rereads.forced_answer.is_empty() && forced_answer.is_empty() {
+                forced_answer = self.rereads.forced_answer.clone();
+                host.thinking("The model keeps re-reading files it already read; asking it to answer with what it has gathered.", false);
+            }
             if let Some(next) = mode_switch {
                 mode = next;
                 host.mode_changed(&mode);
@@ -955,6 +1119,7 @@ impl Agent {
             mode,
             tool_names: &names,
             project_instructions: &instructions,
+            memory: self.memory(),
             specialist_instructions: specialist,
             host_name: &self.options.host_name,
             file_part_lines: file_part_lines(output_token_budget(context_window(&self.settings))),
@@ -965,37 +1130,100 @@ impl Agent {
     }
 
     /// One model request, tried again after a rate limit, a server error or a dropped connection.
-    async fn request_model(&self, request: &ChatRequest, host: &dyn Host, cancel: &CancellationToken) -> Result<Completion, ProviderError> {
+    async fn request_model(&self, request: &ChatRequest, host: &dyn Host, cancel: &CancellationToken) -> Result<Reply, ProviderError> {
         let Some(provider) = active_provider(&self.settings) else {
             return Err(ProviderError::Other("No model is set up. Open Settings and add a provider.".into()));
         };
         let stream = self.settings["streamResponses"] != json!(false);
         let idle = Duration::from_secs(self.settings["timeoutSeconds"].as_u64().unwrap_or(180).max(1));
         let redactor = self.redactor(&provider);
+        // Both guards watch the reply as it grows, so they need streaming. A model that thinks for thousands of tokens,
+        // or drafts whole files in its thinking, is stopped and asked again without reasoning. A write_file part that runs
+        // well past the lines asked for is stopped and its complete lines saved, minutes before the output limit.
+        let max_tokens = request.max_tokens.unwrap_or(4000);
+        let level = request.reasoning.as_deref();
+        let guard_tokens = if stream && !request.tools.is_empty() && level != Some("off") { runaway_reasoning_limit(max_tokens, level) } else { 0 };
+        let part_stop = if stream && request.tools.iter().any(|t| t["name"] == "write_file") { part_stop_lines_for(max_tokens) } else { 0 };
         let mut attempt = 0;
         loop {
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
-            let mut on_delta = |delta: Delta| match delta {
-                Delta::Content(text) => {
-                    if last_emit.elapsed() >= Duration::from_millis(40) {
-                        last_emit = Instant::now();
-                        host.agent_message(&text, true, None);
+            let started = Instant::now();
+            let mut last_emit = started - Duration::from_secs(1);
+            // Cancelled by a guard, to stop this request only.
+            let abort = cancel.child_token();
+            let (mut content, mut reasoning) = (String::new(), String::new());
+            let (mut checked_at, mut part_checked_at) = (0usize, 0usize);
+            let mut runaway: Option<Runaway> = None;
+            let mut oversized: Option<(usize, String)> = None;
+            let result = {
+                let mut on_delta = |delta: Delta| match delta {
+                    Delta::Content(text) => {
+                        if last_emit.elapsed() >= Duration::from_millis(40) {
+                            last_emit = Instant::now();
+                            host.agent_message(&text, true, None);
+                        }
+                        content = text;
                     }
-                }
-                Delta::Reasoning(text) => {
-                    if last_emit.elapsed() >= Duration::from_millis(40) {
-                        last_emit = Instant::now();
-                        host.thinking(&text, true);
+                    Delta::Reasoning(text) => {
+                        if last_emit.elapsed() >= Duration::from_millis(40) {
+                            last_emit = Instant::now();
+                            host.thinking(&text, true);
+                        }
+                        // Checked every ~2000 characters, not on every token: the reasoning can grow to hundreds of KB.
+                        if guard_tokens > 0 && runaway.is_none() && content.is_empty() && text.len().saturating_sub(checked_at) >= 2000 {
+                            checked_at = text.len();
+                            runaway = detect_runaway_reasoning(&text, guard_tokens);
+                            if runaway.is_some() {
+                                abort.cancel();
+                            }
+                        }
+                        reasoning = text;
                     }
-                }
-                Delta::ToolProgress { name, target, tokens } => host.tool_progress(Some(json!({ "name": name, "target": target, "tokens": tokens }))),
+                    Delta::ToolProgress { name, target, tokens, arguments } => {
+                        host.tool_progress(Some(json!({ "name": name, "target": target, "tokens": tokens })));
+                        if part_stop > 0 && oversized.is_none() && !arguments.is_empty() {
+                            if arguments.len() < part_checked_at {
+                                part_checked_at = 0; // a new call
+                            }
+                            if arguments.len() - part_checked_at >= 2000 {
+                                part_checked_at = arguments.len();
+                                let lines = count_escaped_lines(&arguments);
+                                if lines > part_stop {
+                                    oversized = Some((lines, arguments));
+                                    abort.cancel();
+                                }
+                            }
+                        }
+                    }
+                };
+                complete_masked(redactor.as_deref(), &self.client, &provider, request, stream, idle, &abort, &mut on_delta).await
             };
-            let result = complete_masked(redactor.as_deref(), &self.client, &provider, request, stream, idle, cancel, &mut on_delta).await;
             if let Some(notice) = redactor.as_ref().and_then(|r| r.take_notice()) {
                 host.thinking(&notice, false);
             }
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
+            // A reply that was already whole when the guard tripped is kept.
+            let whole = matches!(&result, Ok(done) if !done.tool_calls.is_empty() && done.tool_calls.iter().all(|c| !c.invalid_arguments));
+            if let Some((lines, raw)) = oversized.filter(|_| !whole) {
+                // Handled like a reply cut off at the output limit: the run saves the complete lines and asks for the rest.
+                let tokens = estimate_tokens(&content) + estimate_tokens(&reasoning) + estimate_tokens(&raw);
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let call = ToolCall { id: format!("call_{}", crate::server::auth::random_token(6)), name: "write_file".into(), parameters: json!({}), invalid_arguments: true, raw_arguments: Some(raw) };
+                let metrics = json!({ "tokens": tokens, "completionTokens": tokens, "durationMs": duration_ms, "tokensPerSecond": tokens as f64 / (duration_ms.max(1) as f64 / 1000.0), "promptTokens": null });
+                return Ok(Reply::Done(Completion { content, reasoning, tool_calls: vec![call], stop_reason: "length".into(), metrics: Some(metrics), part_cut_at_lines: Some(lines) }));
+            }
+            let answered = matches!(&result, Ok(done) if !done.content.is_empty() || !done.tool_calls.is_empty());
+            if let Some(runaway) = runaway.filter(|_| !answered) {
+                // Closes the open thinking entry, so the next reasoning starts a new one.
+                host.thinking(&reasoning, false);
+                return Ok(Reply::Runaway(match runaway {
+                    Runaway::Code => "it was writing code in its thinking instead of in a tool call".into(),
+                    Runaway::Length => format!("it thought for more than ~{guard_tokens} tokens without answering or calling a tool"),
+                }));
+            }
             match result {
-                Ok(done) => return Ok(done),
+                Ok(done) => return Ok(Reply::Done(done)),
                 Err(error) if error.retryable() && context_overflow(&error).is_none() && attempt < max_provider_retries(&self.settings) && !(unreadable_output(&error) && attempt >= 1) => {
                     attempt += 1;
                     let retry_limit = max_provider_retries(&self.settings);
@@ -1011,8 +1239,8 @@ impl Agent {
     }
 
     /// Checks, asks, runs and reports one tool call. The returned result goes back to the model.
-    async fn run_one_tool(&mut self, call: &mut ToolCall, mode: &str, offered: &HashSet<String>, cut_off: bool, host: &dyn Host, cancel: &CancellationToken) -> ToolResult {
-        if let Some(blocked) = self.prepare_tool(call, mode, offered, cut_off, host).await {
+    async fn run_one_tool(&mut self, call: &mut ToolCall, mode: &str, offered: &HashSet<String>, host: &dyn Host, cancel: &CancellationToken) -> ToolResult {
+        if let Some(blocked) = self.prepare_tool(call, mode, offered, host).await {
             return blocked;
         }
         let result = self.execute_tool(call, mode, host, cancel).await;
@@ -1032,16 +1260,12 @@ impl Agent {
 
     /// Everything before a call runs: schema check, repeat guard, permission. `Some` is the result of a call that must
     /// not run (the model reads why); `None` means go ahead.
-    async fn prepare_tool(&mut self, call: &mut ToolCall, mode: &str, offered: &HashSet<String>, cut_off: bool, host: &dyn Host) -> Option<ToolResult> {
+    async fn prepare_tool(&mut self, call: &mut ToolCall, mode: &str, offered: &HashSet<String>, host: &dyn Host) -> Option<ToolResult> {
         let file_path = call.parameters["file_path"].as_str().map(str::to_string);
         let fail = |host: &dyn Host, call: &ToolCall, message: String, path: Option<&str>| {
             host.tool_log(&call.name, &format!("Error: {message}"), path);
             Some(ToolResult { success: false, error: Some(message), ..Default::default() })
         };
-        if call.invalid_arguments && cut_off {
-            let limit = file_part_lines(output_token_budget(context_window(&self.settings)));
-            return fail(host, call, format!("Your reply was cut off at the output limit, so the arguments of {} were lost. Send it again in smaller pieces: for a large file use write_file in parts of at most {limit} lines, the later parts with append: true.", call.name), file_path.as_deref());
-        }
         if let Some(problem) = validate_tool_call(call, offered, mode, &self.additional) {
             return fail(host, call, problem, file_path.as_deref());
         }
@@ -1083,6 +1307,7 @@ impl Agent {
     /// Runs a call that passed `prepare_tool`, then the PostToolUse hooks: what they print is added to the result.
     async fn execute_tool(&self, call: &ToolCall, mode: &str, host: &dyn Host, cancel: &CancellationToken) -> ToolResult {
         let mut result = self.execute_tool_inner(call, mode, host, cancel).await;
+        self.executor.add_directory_instructions(call, &mut result);
         if !super::hooks::hooks_for(&self.settings["hooks"], "PostToolUse", Some(&call.name)).is_empty() {
             let response = if result.success { result.output.chars().take(4000).collect::<String>() } else { result.error.clone().unwrap_or_default() };
             let payload = json!({ "tool_name": call.name, "tool_input": call.parameters, "tool_response": { "success": result.success, "output": response }, "file_path": result.file_path });
@@ -1111,6 +1336,15 @@ impl Agent {
                 ToolResult { success: result.success, output: result.output, error: result.error, images: result.images, ..Default::default() }
             }
             "tool_search" => self.search_deferred(call.parameters["query"].as_str().unwrap_or("")),
+            "memory" => match self.memory_store() {
+                Some(store) => Self::text_result(super::memory::run_tool(&store, &call.parameters)),
+                None => Self::text_result(Err("Memory is not available here.".into())),
+            },
+            "session_search" => {
+                let p = &call.parameters;
+                let past = self.past_conversations.as_ref().map(|source| source()).unwrap_or_default();
+                Self::text_result(super::session_search::search_sessions(&past, p["query"].as_str().unwrap_or(""), p["conversation_id"].as_str().unwrap_or(""), p["from"].as_u64().unwrap_or(1)))
+            }
             "web_fetch" => {
                 let page = self.executor.execute(call, cancel).await;
                 self.condense_page(call, page, cancel).await
@@ -1123,6 +1357,13 @@ impl Agent {
             _ => self.executor.execute(call, cancel).await,
         }
     }
+    fn text_result(result: Result<String, String>) -> ToolResult {
+        match result {
+            Ok(output) => ToolResult { success: true, output, ..Default::default() },
+            Err(error) => ToolResult { success: false, error: Some(error), ..Default::default() },
+        }
+    }
+
     /// What the model asked of a fetched page: a long page is condensed to the answer by the model itself.
     async fn condense_page(&self, call: &ToolCall, mut result: ToolResult, cancel: &CancellationToken) -> ToolResult {
         if !result.success {
@@ -1197,14 +1438,14 @@ impl Agent {
 
     /// The calls of one reply, in order. Consecutive explore sub-agents run at the same time; everything else one by one.
     /// Returns the calls with their results, so the caller can tell a repeat from a real failure.
-    async fn run_group(&mut self, mut group: Vec<ToolCall>, mode: &str, offered: &HashSet<String>, cut_off: bool, host: &dyn Host, cancel: &CancellationToken) -> Vec<(ToolCall, ToolResult)> {
+    async fn run_group(&mut self, mut group: Vec<ToolCall>, mode: &str, offered: &HashSet<String>, host: &dyn Host, cancel: &CancellationToken) -> Vec<(ToolCall, ToolResult)> {
         if group.len() == 1 {
-            let result = self.run_one_tool(&mut group[0], mode, offered, cut_off, host, cancel).await;
+            let result = self.run_one_tool(&mut group[0], mode, offered, host, cancel).await;
             return vec![(group.remove(0), result)];
         }
         let mut blocked: Vec<Option<ToolResult>> = Vec::new();
         for call in group.iter_mut() {
-            blocked.push(self.prepare_tool(call, mode, offered, cut_off, host).await);
+            blocked.push(self.prepare_tool(call, mode, offered, host).await);
         }
         let shared: &Agent = &*self;
         let runs = group.iter().zip(blocked.iter()).map(|(call, blocked)| async move { if blocked.is_some() { None } else { Some(shared.execute_tool(call, mode, host, cancel).await) } });
@@ -1518,12 +1759,66 @@ pub(crate) mod tests {
         let mut settings = default_settings();
         settings["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "test-model", "apiKey": "" }]);
         settings["activeProviderId"] = json!("fake");
-        let options = AgentOptions { env: std::env::vars().collect(), shell_owner: "c1".into(), host_name: "the Arzeno web app".into(), reserved_ports: vec![8765], trusted: true, home: None, retry_base: Duration::from_millis(5), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
+        let options = AgentOptions { env: std::env::vars().collect(), shell_owner: "c1".into(), host_name: "the Arzeno web app".into(), reserved_ports: vec![8765], trusted: true, home: None, memory_home: None, retry_base: Duration::from_millis(5), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
         (Agent::new(root.clone(), settings, options, Default::default()), root)
     }
 
     async fn run(agent: &mut Agent, host: &Recorder, prompt: &str, mode: &str) {
         agent.run(prompt, mode, &[], "", host, &CancellationToken::new()).await;
+    }
+
+    #[tokio::test]
+    async fn a_subfolder_agents_md_is_given_once_and_a_broken_json_file_is_reported() {
+        let (base, seen) = fake_server(vec![
+            tool_reply(vec![("r1", "ReadFile", json!({ "file_path": "web/a.json" }))]),
+            tool_reply(vec![("e1", "edit_file", json!({ "file_path": "web/a.json", "old_string": "1}", "new_string": "1,}" }))]),
+            text_reply("done"),
+        ])
+        .await;
+        let (mut agent, root) = agent_for(&base, "aids-folder");
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web/AGENTS.md"), "Use tabs.").unwrap();
+        std::fs::write(root.join("web/a.json"), "{\"a\": 1}").unwrap();
+        run(&mut agent, &Recorder { approve_all: true, ..Default::default() }, "go", "agent").await;
+        let seen = seen.lock().unwrap();
+        let results = tool_results(&seen[2]);
+        assert!(results[0].contains("Instructions for files under web/ (its AGENTS.md):\nUse tabs."), "{results:?}");
+        assert!(results[1].contains("no longer valid JSON") && !results[1].contains("Use tabs."), "{results:?}");
+        assert!(!tools_of(&seen[0]).iter().any(|t| t == "memory" || t == "session_search"));
+    }
+
+    #[tokio::test]
+    async fn memory_asks_first_and_the_prompt_keeps_the_snapshot_it_started_with() {
+        let (base, seen) = fake_server(vec![
+            tool_reply(vec![("m1", "memory", json!({ "target": "project", "action": "add", "content": "Uses cargo" }))]),
+            text_reply("saved"),
+            tool_reply(vec![("s1", "session_search", json!({ "query": "deploy" }))]),
+            text_reply("found"),
+        ])
+        .await;
+        let (mut agent, root) = agent_for(&base, "aids-memory");
+        let home = root.parent().unwrap().join("server-home");
+        let store = MemoryStore::new(&root, &home);
+        store.update(crate::agent::memory::MemoryTarget::User, "add", "Prefers short answers", "").unwrap();
+        agent.options.memory_home = Some(home.clone());
+        agent.set_past_conversations(Arc::new(|| vec![json!({ "id": "c1", "title": "Deploy", "messages": [{ "role": "user", "content": "deploy it" }] })]));
+        let host = Recorder { approve_all: true, ..Default::default() };
+        run(&mut agent, &host, "remember", "agent").await;
+        run(&mut agent, &host, "what did we do", "agent").await;
+        assert_eq!(store.entries(crate::agent::memory::MemoryTarget::Project), ["Uses cargo"]);
+        let approvals = host.approvals.lock().unwrap();
+        let (_, meta) = approvals.iter().find(|(tool, _)| tool == "memory").unwrap();
+        assert!(!meta.read_only);
+        assert_eq!(meta.scope, Some(("memory".into(), "saving to memory".into())));
+        assert_eq!(meta.description, "Remember (this project):\nUses cargo");
+        let seen = seen.lock().unwrap();
+        let system = |i: usize| seen[i]["messages"][0]["content"].as_str().unwrap().to_string();
+        assert!(system(0).contains("# Memory") && system(0).contains("- Prefers short answers"));
+        assert_eq!(system(0), system(3), "a save does not rewrite the system prompt");
+        assert!(tool_results(&seen[3]).last().unwrap().contains("c1 | unknown date | Deploy"));
+        for mode in ["ask", "plan"] {
+            assert!(!agent.tools_now(mode).iter().any(|t| t["name"] == "memory"), "{mode}");
+        }
     }
 
     #[tokio::test]
@@ -1562,6 +1857,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_refusal_as_too_long_is_told_apart_and_its_numbers_are_read() {
+        assert!(context_overflow(&ProviderError::Http { status: 413, message: "Request too large on tokens per min: reduce the length of the messages".into() }).is_none());
         let http = |status: u16, message: &str| ProviderError::Http { status, message: message.to_string() };
         assert_eq!(context_overflow(&http(400, "Message too long: 115485 tokens exceeds the 95232-token context window. Try increasing the Context Length")), Some((Some(115485), Some(95232))));
         assert_eq!(context_overflow(&http(400, "request (12,345 tokens) exceeds the available context size (8,192 tokens)")), Some((Some(12345), Some(8192))));
@@ -1883,6 +2179,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_conversation_gets_smaller_even_when_the_model_writes_no_summary() {
+        let big = "word ".repeat(4000);
+        let (base, seen) = fake_server(vec![text_reply(&big), text_reply(""), text_reply(""), text_reply(""), text_reply(""), text_reply("")]).await;
+        let (mut agent, _) = agent_for(&base, "summary-full");
+        run(&mut agent, &Recorder::default(), "go", "agent").await;
+        agent.learned_window = Some(8_000);
+        let before: u64 = agent.history().iter().map(message_tokens).sum();
+        let text = agent.summarize_history(&CancellationToken::new(), &mut |_, _| {}).await.unwrap().unwrap();
+        assert!(text.contains("end of the transcript"));
+        assert!(agent.history().iter().map(message_tokens).sum::<u64>() < before);
+        drop(seen);
+    }
+
+    #[test]
+    fn thinking_is_left_out_of_a_summary() {
+        assert_eq!(compaction::strip_thinking("<think>long</think>\nThe summary."), "The summary.");
+        assert_eq!(compaction::strip_thinking("rest of thought</think>The summary."), "The summary.");
+        assert_eq!(compaction::strip_thinking("<think>never ended"), "");
+    }
+
+    #[tokio::test]
     async fn a_reply_the_server_cannot_read_is_asked_again_in_smaller_steps() {
         let broken = (500, "{\"error\":{\"message\":\"The model produced output that does not match the expected peg-native format\"}}".to_string());
         let (base, seen) = fake_server(vec![broken.clone(), broken, text_reply("back")]).await;
@@ -1966,6 +2283,84 @@ pub(crate) mod tests {
         assert!(!host.lines().contains(&"message:never".to_string()));
     }
 
+    fn stream_reply(chunks: Vec<Value>) -> (u16, String) {
+        (200, sse(chunks))
+    }
+
+    fn last_message(request: &Value) -> String {
+        request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("").to_string()
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_written_as_text_runs() {
+        let (base, seen) = fake_server(vec![text_reply("<tool_call><function=read_file><parameter=file_path>a.txt</parameter></function></tool_call>"), text_reply("It says hi.")]).await;
+        let (mut agent, root) = agent_for(&base, "text-call");
+        std::fs::write(root.join("a.txt"), "hi\n").unwrap();
+        run(&mut agent, &Recorder::default(), "read it", "agent").await;
+        assert!(last_message(&seen.lock().unwrap()[1]).contains("hi"));
+    }
+
+    #[tokio::test]
+    async fn an_announced_step_is_reminded_twice_and_then_the_run_ends() {
+        let (base, seen) = fake_server((0..3).map(|_| text_reply("Let me check the files.")).collect()).await;
+        let (mut agent, _) = agent_for(&base, "announce");
+        let host = Recorder::default();
+        run(&mut agent, &host, "check", "agent").await;
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert!(last_message(&seen.lock().unwrap()[1]).contains("did not call any tool"));
+        assert!(host.lines().iter().any(|l| l.contains("even after 2 reminders")), "{:?}", host.lines());
+    }
+
+    #[tokio::test]
+    async fn runaway_reasoning_is_stopped_and_asked_again_without_thinking() {
+        let thinking = "  let value = compute(something, another);\n".repeat(100);
+        let (base, seen) = fake_server(vec![stream_reply(vec![json!({ "choices": [{ "delta": { "reasoning_content": thinking } }] })]), text_reply("Done.")]).await;
+        let (mut agent, _) = agent_for(&base, "runaway");
+        let host = Recorder::default();
+        run(&mut agent, &host, "go", "agent").await;
+        let second = seen.lock().unwrap()[1].clone();
+        assert_eq!(second["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(last_message(&second).contains("writing code in its thinking"), "{}", last_message(&second));
+        assert!(host.lines().contains(&"message:Done.".to_string()), "{:?}", host.lines());
+    }
+
+    #[tokio::test]
+    async fn the_complete_lines_of_a_cut_off_write_are_saved() {
+        let cut = stream_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c", "function": { "name": "write_file", "arguments": "{\"file_path\":\"big.txt\",\"content\":\"one\\ntwo\\nthr" } }] }, "finish_reason": "length" }] })]);
+        let rest = tool_reply(vec![("d", "write_file", json!({ "file_path": "big.txt", "content": "three\n", "append": true }))]);
+        let (base, seen) = fake_server(vec![cut, rest, text_reply("ok")]).await;
+        let (mut agent, root) = agent_for(&base, "salvage");
+        run(&mut agent, &Recorder { approve_all: true, ..Default::default() }, "big file", "agent").await;
+        assert_eq!(std::fs::read_to_string(root.join("big.txt")).unwrap(), "one\ntwo\nthree\n");
+        let second = seen.lock().unwrap()[1].clone();
+        assert!(last_message(&second).contains("2 complete lines") && last_message(&second).contains("append: true"), "{}", last_message(&second));
+    }
+
+    #[tokio::test]
+    async fn a_write_part_far_over_the_size_asked_for_is_stopped_and_saved() {
+        let content = "a line of the file\\n".repeat(2000);
+        let long = stream_reply(vec![json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c", "function": { "name": "write_file", "arguments": format!("{{\"file_path\":\"long.txt\",\"content\":\"{content}") } }] } }] })]);
+        let (base, seen) = fake_server(vec![long, text_reply("ok")]).await;
+        let (mut agent, root) = agent_for(&base, "oversized");
+        run(&mut agent, &Recorder { approve_all: true, ..Default::default() }, "long file", "agent").await;
+        assert_eq!(std::fs::read_to_string(root.join("long.txt")).unwrap().lines().count(), 2000);
+        assert!(last_message(&seen.lock().unwrap()[1]).contains("was stopped after 2000 lines"));
+    }
+
+    #[tokio::test]
+    async fn reading_the_same_file_again_and_again_ends_in_an_answer() {
+        // A different limit each time, so the identical-call guard does not step in first.
+        let mut replies: Vec<(u16, String)> = (0..10).map(|i| tool_reply(vec![("r", "read_file", json!({ "file_path": "a.txt", "limit": 100 + i }))])).collect();
+        replies.push(text_reply("Here is what I found."));
+        let (base, seen) = fake_server(replies).await;
+        let (mut agent, root) = agent_for(&base, "reread");
+        std::fs::write(root.join("a.txt"), "x\n").unwrap();
+        run(&mut agent, &Recorder::default(), "look", "agent").await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 11);
+        assert!(last_message(&seen[10]).contains("keep re-reading files"), "{}", last_message(&seen[10]));
+    }
+
     #[tokio::test]
     async fn arguments_cut_off_at_the_output_limit_tell_the_model_to_write_in_parts() {
         let cut = (200, sse(vec![json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c", "function": { "name": "write_file", "arguments": "{\"file_path\":\"big.txt\",\"content\":\"abc" } }] }, "finish_reason": "length" }] })]));
@@ -1984,7 +2379,7 @@ pub(crate) mod tests {
         let (mut agent, _) = {
             let dir = std::env::temp_dir().join("arzeno-compact");
             std::fs::create_dir_all(&dir).unwrap();
-            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
+            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, memory_home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
             (Agent::new(dir.clone(), default_settings(), options, Default::default()), dir)
         };
         agent.history.push(json!({ "role": "user", "content": "task" }));
@@ -2010,7 +2405,7 @@ pub(crate) mod tests {
         let build = |settings: Value| {
             let dir = std::env::temp_dir().join(format!("arzeno-compact-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
+            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, memory_home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
             Agent::new(dir.clone(), settings, options, Default::default())
         };
         let fill = |agent: &mut Agent| {
@@ -2116,7 +2511,7 @@ pub(crate) mod tests {
         let (mut agent, _) = {
             let dir = std::env::temp_dir().join("arzeno-compact-rewrite");
             std::fs::create_dir_all(&dir).unwrap();
-            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
+            let options = AgentOptions { env: vec![], shell_owner: "c".into(), host_name: "h".into(), reserved_ports: vec![], trusted: true, home: None, memory_home: None, retry_base: Duration::from_millis(1), subagent: None, web: crate::agent::web::WebOptions { allow_hosts: vec!["127.0.0.1".into()], search_base: None }, store: Default::default(), browser_reserved: vec![] };
             (Agent::new(dir.clone(), default_settings(), options, Default::default()), dir)
         };
         agent.history.push(json!({ "role": "user", "content": "task" }));
@@ -2558,7 +2953,7 @@ pub(crate) mod tests {
         let mut settings = default_settings();
         settings["providers"] = json!([{ "id": "fake", "name": "Fake", "type": "OpenAICompatible", "baseUrl": base, "model": "test-model", "apiKey": "" }]);
         settings["activeProviderId"] = json!("fake");
-        let options = AgentOptions { env: std::env::vars().collect(), shell_owner: "c1".into(), host_name: "the Arzeno web app".into(), reserved_ports: vec![8765], trusted: true, home: Some(home.clone()), retry_base: Duration::from_millis(5), subagent: None, web: Default::default(), store, browser_reserved: vec![] };
+        let options = AgentOptions { env: std::env::vars().collect(), shell_owner: "c1".into(), host_name: "the Arzeno web app".into(), reserved_ports: vec![8765], trusted: true, home: Some(home.clone()), memory_home: None, retry_base: Duration::from_millis(5), subagent: None, web: Default::default(), store, browser_reserved: vec![] };
         (Agent::new(root.clone(), settings, options, Default::default()), root, home)
     }
 

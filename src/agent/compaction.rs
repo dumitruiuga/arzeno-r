@@ -50,6 +50,31 @@ pub fn parts(history: &[Value], budget_tokens: u64) -> Vec<String> {
     parts
 }
 
+/// The summary without what a model that thinks anyway wrote around it: kept, the thinking would take back the room the
+/// compaction just freed. A reply whose thinking never ended has no summary.
+pub fn strip_thinking(text: &str) -> String {
+    let mut text = text.to_string();
+    while let Some(start) = text.find("<think>") {
+        match text[start..].find("</think>") {
+            Some(end) => text.replace_range(start..start + end + "</think>".len(), ""),
+            None => text.truncate(start),
+        }
+    }
+    // Some chat templates open the block in the prompt, so only its end is in the reply.
+    if let Some(end) = text.rfind("</think>") {
+        text.replace_range(..end + "</think>".len(), "");
+    }
+    text.trim().to_string()
+}
+
+/// What stands in for the summary when the model cannot write one and the window is full: the end of the transcript.
+pub fn transcript_tail(history: &[Value], budget_tokens: u64) -> String {
+    let text = parts(history, budget_tokens).join("\n\n");
+    let limit = (budget_tokens as usize * 6 / 5).max(2000);
+    let skip = text.chars().count().saturating_sub(limit);
+    format!("(The automatic summary failed; the end of the transcript follows.)\n{}", text.chars().skip(skip).collect::<String>())
+}
+
 /// What the summary must contain; `conversation` says where the model finds it.
 pub fn instruction(conversation: &str, max_tokens: u64) -> String {
     // Well under the limit (a word is more than a token in some languages), so it is finished before being cut off.

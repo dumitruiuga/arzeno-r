@@ -496,7 +496,7 @@ impl Redactor {
         match delta {
             Delta::Content(text) => Delta::Content(self.unmask(self.without_partial(&text))),
             Delta::Reasoning(text) => Delta::Reasoning(self.unmask(self.without_partial(&text))),
-            Delta::ToolProgress { name, target, tokens } => Delta::ToolProgress { name, target: target.map(|t| self.unmask(&t)), tokens },
+            Delta::ToolProgress { name, target, tokens, arguments } => Delta::ToolProgress { name, target: target.map(|t| self.unmask(&t)), tokens, arguments: self.unmask_with(&arguments, true) },
         }
     }
 
@@ -681,7 +681,7 @@ mod tests {
         assert_eq!(shown, format!("key: {KEY} [done]"));
         let Delta::Reasoning(text) = r.restore_delta(Delta::Reasoning("a [REDACTED_API_".into())) else { panic!() };
         assert_eq!(text, "a ");
-        let Delta::ToolProgress { target, .. } = r.restore_delta(Delta::ToolProgress { name: "n".into(), target: Some("[REDACTED_API_KEYS_1]".into()), tokens: 1 }) else { panic!() };
+        let Delta::ToolProgress { target, .. } = r.restore_delta(Delta::ToolProgress { name: "n".into(), target: Some("[REDACTED_API_KEYS_1]".into()), tokens: 1, arguments: String::new() }) else { panic!() };
         assert_eq!(target.as_deref(), Some(KEY));
     }
 }

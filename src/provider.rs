@@ -2,9 +2,11 @@
 //! vLLM, LM Studio, OpenAI, OpenRouter), streamed or not, with tool calls.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use regex::Regex;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +29,8 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     pub stop_reason: String,
     pub metrics: Option<Value>,
+    /// Set when Arzeno stopped the reply because a write_file part ran past the part size: the lines written by then.
+    pub part_cut_at_lines: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -45,7 +49,8 @@ pub enum Delta {
     Content(String),
     Reasoning(String),
     /// A tool call being written: its name, the target file once known, and roughly how many tokens so far.
-    ToolProgress { name: String, target: Option<String>, tokens: u64 },
+    /// `arguments` is the raw text so far of a write_file (empty for other tools), for the part-size guard.
+    ToolProgress { name: String, target: Option<String>, tokens: u64, arguments: String },
 }
 
 #[derive(Debug)]
@@ -151,6 +156,80 @@ struct PartialCall {
     arguments: String,
 }
 
+fn progress(call: &PartialCall) -> Delta {
+    let arguments = if call.name == "write_file" { call.arguments.clone() } else { String::new() };
+    Delta::ToolProgress { name: call.name.clone(), target: target_so_far(&call.arguments), tokens: estimate_tokens(&call.arguments), arguments }
+}
+
+fn text_call(name: &str, parameters: Value) -> ToolCall {
+    let name = if name == "list_files" { "list_directory" } else { name };
+    ToolCall { id: format!("call_{}", crate::server::auth::random_token(6)), name: name.to_string(), parameters, invalid_arguments: false, raw_arguments: None }
+}
+
+/// `{"name": …, "arguments": …}`, also with both inside a "function" object.
+fn json_text_call(body: &str) -> Option<ToolCall> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let name = parsed["name"].as_str().or_else(|| parsed["function"]["name"].as_str()).filter(|n| !n.is_empty())?;
+    let arguments = if parsed["arguments"].is_null() { &parsed["function"]["arguments"] } else { &parsed["arguments"] };
+    let parameters = match arguments {
+        Value::String(raw) => parse_arguments(raw).0,
+        object @ Value::Object(_) => object.clone(),
+        _ => json!({}),
+    };
+    Some(text_call(name, parameters))
+}
+
+/// The `<parameter=x>…</parameter>` list of a `<function=…>` call. File text keeps its indentation and stays text,
+/// also when it happens to be valid JSON; other values are read as JSON when they are.
+fn text_parameters(body: &str) -> Value {
+    static PARAMETER: OnceLock<Regex> = OnceLock::new();
+    let pattern = PARAMETER.get_or_init(|| Regex::new(r"(?is)<parameter=([^>]+)>(.*?)</parameter>").unwrap());
+    let mut parameters = serde_json::Map::new();
+    for found in pattern.captures_iter(body) {
+        let name = found[1].trim().to_string();
+        let raw = &found[2];
+        let value = if matches!(name.as_str(), "content" | "old_string" | "new_string") {
+            let raw = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')).unwrap_or(raw);
+            Value::String(raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw).to_string())
+        } else {
+            serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.trim().to_string()))
+        };
+        parameters.insert(name, value);
+    }
+    Value::Object(parameters)
+}
+
+/// Tool calls a model wrote as text instead of calling the tool (`<tool_call>{…}</tool_call>`, `<function=name>…`,
+/// DeepSeek's DSML form): the text without them, and the calls. Malformed ones stay visible in the text.
+pub fn extract_text_tool_calls(content: &str) -> (String, Vec<ToolCall>) {
+    static DSML: OnceLock<Regex> = OnceLock::new();
+    static FUNCTION: OnceLock<Regex> = OnceLock::new();
+    static JSON: OnceLock<Regex> = OnceLock::new();
+    if !content.contains('<') {
+        return (content.to_string(), Vec::new());
+    }
+    let dsml = DSML.get_or_init(|| Regex::new(r"(?is)<｜DSML｜tool_call>\s*<function_call>\s*(.*?)\s*</function_call>\s*</｜DSML｜tool_call>").unwrap());
+    let function = FUNCTION.get_or_init(|| Regex::new(r"(?is)(?:<tool_call>\s*)?<function=([^>]+)>(.*?)</function>(?:\s*</tool_call>)?").unwrap());
+    let json_block = JSON.get_or_init(|| Regex::new(r"(?is)<tool_call>\s*(.*?)\s*</tool_call>").unwrap());
+    let mut calls = Vec::new();
+    let text = dsml.replace_all(content, |found: &regex::Captures| {
+        calls.extend(json_text_call(&found[1]));
+        String::new()
+    });
+    let text = function.replace_all(&text, |found: &regex::Captures| {
+        calls.push(text_call(found[1].trim(), text_parameters(&found[2])));
+        String::new()
+    });
+    let text = json_block.replace_all(&text, |found: &regex::Captures| match json_text_call(&found[1]) {
+        Some(call) => {
+            calls.push(call);
+            String::new()
+        }
+        None => found[0].to_string(),
+    });
+    (text.trim().to_string(), calls)
+}
+
 /// Collects the chunks of a streamed reply.
 #[derive(Default)]
 pub struct Accumulator {
@@ -213,12 +292,26 @@ impl Accumulator {
                 if let Some(arguments) = call["function"]["arguments"].as_str() {
                     entry.arguments.push_str(arguments);
                 }
-                on_delta(Delta::ToolProgress { name: entry.name.clone(), target: target_so_far(&entry.arguments), tokens: estimate_tokens(&entry.arguments) });
+                on_delta(progress(entry));
             }
         }
     }
 
+    /// The reply of an OpenAI-compatible server: also reads the tool calls a model wrote as text.
     pub fn finish(self, started: Instant) -> Completion {
+        let mut done = self.collect(started);
+        let (content, written) = extract_text_tool_calls(&done.content);
+        if !written.is_empty() {
+            if done.tool_calls.is_empty() && done.stop_reason == "stop" {
+                done.stop_reason = "tool_calls".into();
+            }
+            done.content = content;
+            done.tool_calls.extend(written);
+        }
+        done
+    }
+
+    fn collect(self, started: Instant) -> Completion {
         let tool_calls: Vec<ToolCall> = self
             .calls
             .into_iter()
@@ -242,7 +335,7 @@ impl Accumulator {
             (None, false) => "tool_calls".to_string(),
             (None, true) => "stop".to_string(),
         };
-        Completion { content: self.content, reasoning: self.reasoning, tool_calls, stop_reason, metrics: Some(metrics) }
+        Completion { content: self.content, reasoning: self.reasoning, tool_calls, stop_reason, metrics: Some(metrics), part_cut_at_lines: None }
     }
 }
 
@@ -398,7 +491,7 @@ impl AnthropicAccumulator {
                     let entry = self.calls.entry(event["index"].as_u64().unwrap_or(0)).or_default();
                     entry.id = block["id"].as_str().unwrap_or("").to_string();
                     entry.name = block["name"].as_str().unwrap_or("").to_string();
-                    on_delta(Delta::ToolProgress { name: entry.name.clone(), target: None, tokens: 0 });
+                    on_delta(Delta::ToolProgress { name: entry.name.clone(), target: None, tokens: 0, arguments: String::new() });
                 } else if let Some(text) = block["text"].as_str().filter(|t| !t.is_empty()) {
                     self.content.push_str(text);
                     on_delta(Delta::Content(self.content.clone()));
@@ -422,7 +515,7 @@ impl AnthropicAccumulator {
                     "input_json_delta" => {
                         let entry = self.calls.entry(event["index"].as_u64().unwrap_or(0)).or_default();
                         entry.arguments.push_str(delta["partial_json"].as_str().unwrap_or(""));
-                        on_delta(Delta::ToolProgress { name: entry.name.clone(), target: target_so_far(&entry.arguments), tokens: estimate_tokens(&entry.arguments) });
+                        on_delta(progress(entry));
                     }
                     _ => {}
                 }
@@ -443,7 +536,7 @@ impl AnthropicAccumulator {
         if inner.finish.is_none() && !inner.calls.is_empty() {
             inner.finish = Some("tool_calls".into());
         }
-        inner.finish(started)
+        inner.collect(started)
     }
 }
 
@@ -631,6 +724,20 @@ mod tests {
         assert_eq!(done.stop_reason, "length");
         let (empty, _) = feed_all(&[json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c", "function": { "name": "todo", "arguments": "" } }] } }] })]);
         assert_eq!((empty.tool_calls[0].invalid_arguments, empty.tool_calls[0].parameters.clone()), (false, json!({})));
+    }
+
+    #[test]
+    fn tool_calls_written_as_text_are_read() {
+        let (done, _) = feed_all(&[json!({ "choices": [{ "delta": { "content": "On it.\n<tool_call>\n<function=write_file>\n<parameter=file_path>a.json</parameter>\n<parameter=content>\n  {\"a\": 1}\n</parameter>\n</function>\n</tool_call>\n<tool_call>{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}</tool_call>" }, "finish_reason": "stop" }] })]);
+        assert_eq!((done.content.as_str(), done.stop_reason.as_str()), ("On it.", "tool_calls"));
+        assert_eq!(done.tool_calls[0].parameters, json!({ "file_path": "a.json", "content": "  {\"a\": 1}" }), "file text stays text, with its indentation");
+        assert_eq!((done.tool_calls[1].name.as_str(), done.tool_calls[1].parameters.clone()), ("list_directory", json!({ "path": "." })));
+        let (text, calls) = extract_text_tool_calls("<function=read_file><parameter=file_path>a</parameter><parameter=limit>20</parameter></function>");
+        assert_eq!((text.as_str(), calls[0].parameters.clone()), ("", json!({ "file_path": "a", "limit": 20 })));
+        let (text, calls) = extract_text_tool_calls("<｜DSML｜tool_call><function_call>{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*\\\"}\"}</function_call></｜DSML｜tool_call>");
+        assert_eq!((text.as_str(), calls[0].name.as_str(), calls[0].parameters.clone()), ("", "glob", json!({ "pattern": "*" })));
+        let broken = "<tool_call>not json</tool_call> stays";
+        assert_eq!(extract_text_tool_calls(broken), (broken.to_string(), Vec::new()));
     }
 
     #[test]
