@@ -1230,7 +1230,8 @@ impl Inner {
         let active = self.active_id();
         self.with_conversation(&active, |c| {
             if let Some(events) = c["events"].as_array_mut() {
-                if let Some(event) = events.iter_mut().rev().find(|e| e["type"] == "file-change" && e["change"]["filePath"] == change["filePath"] && e["decision"].is_null()) {
+                // Every open change of the file, as the page does: else the earlier ones come back after a reload.
+                for event in events.iter_mut().filter(|e| e["type"] == "file-change" && e["change"]["filePath"] == change["filePath"] && e["decision"].is_null()) {
                     event["decision"] = json!(decision);
                 }
             }
@@ -1996,6 +1997,29 @@ mod tests {
         assert_eq!(got.iter().filter(|m| m["type"] == "approval-request").count(), 1);
         assert_eq!(got.iter().filter(|m| m["type"] == "file-change").count(), 2);
         assert!(got.iter().any(|m| m["type"] == "tool-log" && m["content"].as_str().unwrap_or("").starts_with("FILE_PATH: a.txt\n")));
+    }
+
+    #[tokio::test]
+    async fn a_decision_covers_every_change_of_the_file() {
+        let (base, _) = fake_server(vec![
+            tool_reply(vec![("c1", "write_file", json!({ "file_path": "a.txt", "content": "one" }))]),
+            tool_reply(vec![("c2", "write_file", json!({ "file_path": "a.txt", "content": "two" }))]),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut r = rig("decide-all", &base);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        r.controller.handle(json!({ "type": "auto-approve-change", "enabled": true }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "write it twice", "mode": "agent" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "conversation-work" && e["active"] == false).await;
+        let change = got.iter().rev().find(|m| m["type"] == "file-change").unwrap()["change"].clone();
+        r.controller.handle(json!({ "type": "file-change-decision", "change": change, "decision": "kept" }), &tx).await;
+        drain(&mut rx).await;
+        r.controller.handle(json!({ "type": "webview-ready" }), &tx).await;
+        let page = drain(&mut rx).await.into_iter().find(|m| m["type"] == "conversation").unwrap();
+        let decisions: Vec<&Value> = page["events"].as_array().unwrap().iter().filter(|e| e["type"] == "file-change").map(|e| &e["decision"]).collect();
+        assert_eq!(decisions, [&json!("kept"), &json!("kept")]);
     }
 
     #[tokio::test]

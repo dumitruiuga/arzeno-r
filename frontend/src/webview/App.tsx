@@ -811,14 +811,18 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   };
 
   const isAgentWorking = status === 'thinking' || status === 'tool';
-  const modifiedFiles = timeline.reduce<Array<Extract<TimelineItem, { type: 'file-change' }>>>((files, item) => {
-    if (item.type !== 'file-change') return files;
+  // One entry per file with changes not yet decided, covering all of them: from before the first to after the last,
+  // so the totals, the diff and "Undo all" are about the whole change, not the last edit.
+  const pendingModifiedFiles = timeline.reduce<Array<Extract<TimelineItem, { type: 'file-change' }>>>((files, item) => {
+    if (item.type !== 'file-change' || item.decision) return files;
     const existingIndex = files.findIndex((entry) => entry.change.filePath === item.change.filePath);
-    if (existingIndex >= 0) files[existingIndex] = item;
-    else files.push(item);
+    if (existingIndex < 0) files.push(item);
+    else {
+      const first = files[existingIndex].change;
+      files[existingIndex] = { ...item, change: { ...item.change, oldContent: first.oldContent, created: first.created } };
+    }
     return files;
   }, []);
-  const pendingModifiedFiles = modifiedFiles.filter((item) => !item.decision);
   const modifiedTotals = pendingModifiedFiles.reduce((totals, item) => {
     const stats = diffStats(item.change.oldContent, item.change.newContent);
     return { added: totals.added + stats.added, removed: totals.removed + stats.removed };
