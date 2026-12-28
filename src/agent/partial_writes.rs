@@ -64,6 +64,50 @@ pub fn count_escaped_lines(raw: &str) -> usize {
     lines
 }
 
+/// The end of what a tool call still being written is about, for the UI to show under the status: the file text of a
+/// write or edit, otherwise the command, search, address or path.
+/// Only the end of the arguments is decoded: they can be tens of KB and this runs while they stream.
+pub fn writing_preview(tool: &str, raw: &str) -> Option<String> {
+    const PREVIEW_BYTES: usize = 3000;
+    const PREVIEW_LINES: usize = 8;
+    const PREVIEW_CHARS: usize = 800;
+    // The argument that says what any other tool is about to do, the most telling first.
+    const KEYS: [&str; 9] = ["\"command\"", "\"pattern\"", "\"query\"", "\"url\"", "\"file_path\"", "\"path\"", "\"prompt\"", "\"description\"", "\"action\""];
+    let key = match tool {
+        "write_file" => "\"content\"",
+        "edit_file" | "multi_replace_string_in_file" => "\"new_string\"",
+        _ => KEYS.into_iter().find(|key| raw.contains(key))?,
+    };
+    // A quoted key inside a string value is escaped, so it never matches.
+    let mut start = raw.rmatch_indices(key).find_map(|(at, _)| {
+        let value = raw[at + key.len()..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+        Some(raw.len() - value.len())
+    })?;
+    if raw.len() - start > PREVIEW_BYTES {
+        let mut from = raw.len() - PREVIEW_BYTES;
+        while !raw.is_char_boundary(from) {
+            from += 1;
+        }
+        // Start after an escaped newline, so the cut never falls inside an escape.
+        let bytes = raw.as_bytes();
+        let newline = raw[from..].match_indices("\\n").map(|(at, _)| from + at).find(|&at| bytes[..at].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 0);
+        start = match newline {
+            Some(at) => at + 2,
+            None => {
+                while bytes[from - 1] == b'\\' && from < bytes.len() {
+                    from += 1;
+                }
+                from
+            }
+        };
+    }
+    let (text, _) = read_partial_json_string(&raw[start..]);
+    let lines: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
+    let tail = lines[lines.len().saturating_sub(PREVIEW_LINES)..].join("\n");
+    let skip = tail.chars().count().saturating_sub(PREVIEW_CHARS);
+    Some(tail.chars().skip(skip).collect::<String>()).filter(|t| !t.is_empty())
+}
+
 /// Appends a part, starting it on a new line when the existing text does not end with one.
 fn append_text(existing: &str, part: &str) -> String {
     if existing.is_empty() {
@@ -452,5 +496,23 @@ mod tests {
         assert_eq!(detect_runaway_reasoning(&"Let me think about the layout of the project.\n".repeat(100), 3000), None);
         assert_eq!(part_stop_lines_for(2048), 225);
         assert_eq!(count_escaped_lines(r"a\nb\\nc\\\nd"), 2);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::writing_preview;
+
+    #[test]
+    fn shows_the_end_of_the_text_being_written() {
+        let body: String = (0..500).map(|i| format!("line {i} \\\"q\\\" \\\\n\\n")).collect();
+        let preview = writing_preview("write_file", &format!(r#"{{"file_path":"a.rs","content":"{body}last"#)).unwrap();
+        assert_eq!(preview.split('\n').count(), 8);
+        assert!(preview.ends_with("line 499 \"q\" \\n\nlast"));
+        assert_eq!(writing_preview("edit_file", r#"{"old_string":"before","new_string": "after\nțară"#).as_deref(), Some("after\nțară"));
+        assert_eq!(writing_preview("edit_file", r#"{"old_string":"bef"#), None);
+        assert_eq!(writing_preview("run_terminal", r#"{"description":"Build","command":"cargo bui"#).as_deref(), Some("cargo bui"));
+        assert_eq!(writing_preview("grep", r#"{"pattern": "fn main","path":"src"}"#).as_deref(), Some("fn main"));
+        assert_eq!(writing_preview("todo_write", r#"{"todos":["#), None);
     }
 }

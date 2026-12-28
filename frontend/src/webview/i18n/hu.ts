@@ -10,6 +10,7 @@ const hu: Translation = {
   'status.working': 'Feldolgozás…',
   'status.error': 'Hiba',
   'status.writingFile': '{file} írása',
+  'status.editingFile': '{file} szerkesztése',
   'status.writingTool': '{tool} előkészítése',
   'thinking.tokens': '{count} token',
   'thinking.open': 'Kattints a teljes gondolatmenet elolvasásához',

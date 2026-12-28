@@ -10,6 +10,7 @@ const ro: Translation = {
   'status.working': 'Se lucrează…',
   'status.error': 'Eroare',
   'status.writingFile': 'Scrie {file}',
+  'status.editingFile': 'Editează {file}',
   'status.writingTool': 'Pregătește {tool}',
 
   // Header

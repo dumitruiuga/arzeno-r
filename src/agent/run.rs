@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::announcement::is_announcement_only;
 use super::compaction;
 use super::memory::MemoryStore;
-use super::partial_writes::{count_escaped_lines, describe_kept_part, describe_length_cut, describe_salvaged_write, detect_runaway_reasoning, part_stop_lines_for, runaway_reasoning_limit, PartWriteTracker, Runaway, SalvagedWrite};
+use super::partial_writes::{count_escaped_lines, writing_preview, describe_kept_part, describe_length_cut, describe_salvaged_write, detect_runaway_reasoning, part_stop_lines_for, runaway_reasoning_limit, PartWriteTracker, Runaway, SalvagedWrite};
 use super::redact::Redactor;
 use super::reread::RereadGuard;
 pub use super::context::{build_user_content, message_tokens, prepare_images, LiveContext};
@@ -1182,7 +1182,8 @@ impl Agent {
                         reasoning = text;
                     }
                     Delta::ToolProgress { name, target, tokens, arguments } => {
-                        host.tool_progress(Some(json!({ "name": name, "target": target, "tokens": tokens })));
+                        let preview = writing_preview(&name, &arguments);
+                        host.tool_progress(Some(json!({ "name": name, "target": target, "tokens": tokens, "preview": preview })));
                         if part_stop > 0 && oversized.is_none() && !arguments.is_empty() {
                             if arguments.len() < part_checked_at {
                                 part_checked_at = 0; // a new call

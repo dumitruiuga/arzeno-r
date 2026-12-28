@@ -10,6 +10,7 @@ const fr: Translation = {
   'status.working': 'Traitement…',
   'status.error': 'Erreur',
   'status.writingFile': 'Écrit {file}',
+  'status.editingFile': 'Modifie {file}',
   'status.writingTool': 'Prépare {tool}',
   'thinking.tokens': '{count} jetons',
   'thinking.open': 'Cliquer pour lire tout le raisonnement',

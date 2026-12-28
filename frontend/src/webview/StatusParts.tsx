@@ -15,18 +15,24 @@ export const WorkingIndicator: React.FC<{ status: string; startedAt?: number; me
   }, []);
   const elapsed = startedAt ? now - startedAt : metrics?.durationMs;
   // While the model writes a tool call (a whole file can take minutes), say what it is writing instead of "Thinking".
+  // Reads and searches name a path too: only the tools that change a file say so.
+  const fileVerb = toolProgress?.name === 'write_file' ? 'status.writingFile'
+    : toolProgress?.name === 'edit_file' || toolProgress?.name === 'multi_replace_string_in_file' ? 'status.editingFile'
+    : undefined;
   const label = toolProgress
-    ? toolProgress.target
-      ? t('status.writingFile', { file: toolProgress.target.split(/[\\/]/).pop() || toolProgress.target })
+    ? toolProgress.target && fileVerb
+      ? t(fileVerb, { file: toolProgress.target.split(/[\\/]/).pop() || toolProgress.target })
       : t('status.writingTool', { tool: toolProgress.name })
     : status === 'tool' ? t('status.tool') : t('status.thinking');
-  return <div className="working-indicator" role="status" aria-live="polite" title={toolProgress?.target}>
+  return <><div className="working-indicator" role="status" aria-live="polite" title={toolProgress?.target}>
     <span className="working-orb" aria-hidden="true"><span /><span /><span /></span>
     <span className="shimmer-text">{label}</span>
     {toolProgress
       ? <span className="working-meta">{elapsed !== undefined && elapsed > 0 ? `${formatDuration(elapsed)} · ` : ''}{formatTokens(toolProgress.tokens)} tok{elapsed !== undefined && elapsed >= 2000 && toolProgress.tokens > 0 ? ` · ${(toolProgress.tokens / (elapsed / 1000)).toFixed(1)} tok/s` : ''}</span>
       : elapsed !== undefined && elapsed > 0 && <span className="working-meta">{formatDuration(elapsed)}{metrics && metrics.tokens > 0 ? ` · ${formatTokens(metrics.tokens)} tok` : ''}{metrics && metrics.tokens > 0 && metrics.tokensPerSecond > 0 ? ` · ${metrics.tokensPerSecond.toFixed(1)} tok/s` : ''}</span>}
-  </div>;
+  </div>
+  {toolProgress?.preview && <pre className="working-preview"><code>{toolProgress.preview}</code></pre>}
+  </>;
 };
 
 export const ContextRing: React.FC<{ used: number; max: number; onClick: () => void; label: string }> = ({ used, max, onClick, label }) => {

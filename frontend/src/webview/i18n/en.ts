@@ -12,6 +12,7 @@ const en: Translation = {
   'status.working': 'Working…',
   'status.error': 'Error',
   'status.writingFile': 'Writing {file}',
+  'status.editingFile': 'Editing {file}',
   'status.writingTool': 'Preparing {tool}',
 
   // Header

@@ -51,6 +51,8 @@ export interface ToolCallProgress {
   target?: string;
   /** Approximate tokens of arguments written so far. */
   tokens: number;
+  /** The end of the file text, command or search being written, shown under the status. */
+  preview?: string;
   /** The call's id and raw arguments so far, for the agent (a part written past its size is stopped and saved); not sent to the UI. */
   id?: string;
   arguments?: string;
