@@ -96,6 +96,33 @@ const JsonSetting: React.FC<{ label: string; hint: string; invalid: string; valu
   );
 };
 
+/** "name<separator>value" entries; an entry still being typed (no separator yet) is left out. */
+const parsePairs = (parts: string[], separator: string): Record<string, string> => {
+  const pairs: Record<string, string> = {};
+  for (const part of parts) {
+    const at = part.indexOf(separator);
+    if (at > 0 && part.slice(0, at).trim()) pairs[part.slice(0, at).trim()] = part.slice(at + 1).trim();
+  }
+  return pairs;
+};
+
+/**
+ * A field for a list or a set of pairs: it shows what is being typed as typed, and the parsed form only after the
+ * field is left, so a comma or a half-written name is not wiped by the round trip.
+ */
+const DraftField: React.FC<{ value: string; onText: (text: string) => void; placeholder: string; multiline?: boolean }> = ({ value, onText, placeholder, multiline }) => {
+  const [draft, setDraft] = useState<string | undefined>();
+  const props = {
+    className: 'settings-field',
+    placeholder,
+    'aria-label': placeholder,
+    value: draft ?? value,
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => { setDraft(event.target.value); onText(event.target.value); },
+    onBlur: () => setDraft(undefined)
+  };
+  return multiline ? <textarea rows={3} spellCheck={false} {...props} /> : <input type="text" {...props} />;
+};
+
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, initialSettings, providerModels, storeItems, installedItems = [], memory, providerStatus = {}, storeUpdates = {}, storeStatus, updateInfo, onMessage, onClose }) => {
   const { lang, setLang, t } = useI18n();
   const [activeCategory, setActiveCategory] = useState('interface');
@@ -624,46 +651,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
               <input
                 type="text"
                 className="settings-field"
-                placeholder="Command"
-                value={server.command}
-                onChange={(e) => updateMcpServer(server.id, { command: e.target.value })}
+                placeholder={t('settings.mcpTarget')}
+                value={server.url ?? server.command}
+                onChange={(e) => updateMcpServer(server.id, /^\s*https?:\/\//i.test(e.target.value) ? { url: e.target.value, command: '' } : { command: e.target.value, url: undefined })}
               />
-              <input
-                type="text"
-                className="settings-field"
-                placeholder="Args (comma-separated)"
-                value={(server.args || []).join(', ')}
-                onChange={(e) =>
-                  updateMcpServer(server.id, {
-                    args: e.target.value.trim()
-                      ? e.target.value.split(',').map((a) => a.trim()).filter(Boolean)
-                      : []
-                  })
-                }
-              />
-              <input
-                type="text"
-                className="settings-field"
-                placeholder="Env (KEY=VALUE, comma-separated)"
-                value={
-                  Object.entries(server.env || {})
-                    .map(([k, v]) => `${k}=${v}`)
-                    .join(', ')
-                }
-                onChange={(e) => {
-                  const text = e.target.value.trim();
-                  const env: Record<string, string> = {};
-                  if (text) {
-                    for (const part of text.split(',')) {
-                      const eq = part.indexOf('=');
-                      if (eq > 0) {
-                        env[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
-                      }
-                    }
-                  }
-                  updateMcpServer(server.id, { env });
-                }}
-              />
+              {server.url !== undefined ? <DraftField
+                multiline
+                placeholder={t('settings.mcpHeaders')}
+                value={Object.entries(server.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n')}
+                onText={(text) => updateMcpServer(server.id, { headers: parsePairs(text.split('\n'), ':') })}
+              /> : <>
+                <DraftField
+                  placeholder="Args (comma-separated)"
+                  value={(server.args || []).join(', ')}
+                  onText={(text) => updateMcpServer(server.id, { args: text.split(',').map((a) => a.trim()).filter(Boolean) })}
+                />
+                <DraftField
+                  placeholder="Env (KEY=VALUE, comma-separated)"
+                  value={Object.entries(server.env || {}).map(([k, v]) => `${k}=${v}`).join(', ')}
+                  onText={(text) => updateMcpServer(server.id, { env: parsePairs(text.split(','), '=') })}
+                />
+              </>}
               <select
                 className="settings-field"
                 title={t('settings.mcpExposureHint')}

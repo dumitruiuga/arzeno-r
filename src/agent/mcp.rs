@@ -1,7 +1,7 @@
 //! Port of `mcp/McpBridge.ts`: MCP servers (Model Context Protocol) started as child processes, their tools offered to the model.
 //!
-//! The protocol is JSON-RPC 2.0, one message per line over the server's stdin and stdout. Only what the agent needs is
-//! implemented: `initialize`, `tools/list` (with paging) and `tools/call`, answering the server's `ping`.
+//! The protocol is JSON-RPC 2.0, one message per line over the server's stdin and stdout, or over HTTP (Streamable
+//! HTTP: each message is a POST, answered with JSON or an event stream). Only what the agent needs is implemented: `initialize`, `tools/list` (with paging) and `tools/call`, answering the server's `ping`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -23,16 +24,117 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
-/// One running server.
+/// One server reached over HTTP.
+struct Http {
+    client: reqwest::Client,
+    url: String,
+    /// Given by the server at `initialize`, and sent back with every later request.
+    session: Mutex<Option<String>>,
+}
+
+impl Http {
+    fn new(config: &Value) -> Result<Self, String> {
+        let url = config["url"].as_str().unwrap_or("").trim().to_string();
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err("the address must start with https:// or http://".into());
+        }
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (key, value) in config["headers"].as_object().into_iter().flatten() {
+            let name = reqwest::header::HeaderName::from_bytes(key.as_bytes()).map_err(|_| format!("{key} is not a valid header name"))?;
+            let value = reqwest::header::HeaderValue::from_str(value.as_str().unwrap_or("")).map_err(|_| format!("the value of the header {key} is not valid"))?;
+            headers.insert(name, value);
+        }
+        // No redirects: the headers hold secrets meant for this address only.
+        let client = reqwest::Client::builder().default_headers(headers).redirect(reqwest::redirect::Policy::none()).connect_timeout(START_TIMEOUT).build().map_err(|e| e.to_string())?;
+        Ok(Self { client, url, session: Mutex::new(None) })
+    }
+
+    fn session(&self) -> Option<String> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Posts one message; `expect` is the id whose answer is wanted (none for a notification).
+    async fn post(&self, message: &Value, expect: Option<u64>) -> Result<Value, String> {
+        let mut request = self.client.post(&self.url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", PROTOCOL_VERSION)
+            .json(message);
+        if let Some(session) = self.session() {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        let response = request.send().await.map_err(|e| format!("could not reach the server: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body: String = response.text().await.unwrap_or_default().chars().take(300).collect();
+            return Err(format!("HTTP {}: {body}", status.as_u16()));
+        }
+        if let Some(session) = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+            *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.to_string());
+        }
+        let Some(id) = expect else { return Ok(Value::Null) };
+        let streamed = response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
+        if !streamed {
+            let message: Value = response.json().await.map_err(|e| format!("the server's answer is not JSON: {e}"))?;
+            return answer(&message);
+        }
+        // Server-sent events: the data lines of an event make one message; the stream may carry others before ours.
+        let mut chunks = response.bytes_stream();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut data = String::new();
+        while let Some(chunk) = chunks.next().await {
+            buffer.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+            if buffer.len() + data.len() > 20_000_000 {
+                return Err("the server's answer is too large".into());
+            }
+            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                let raw: Vec<u8> = buffer.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&raw);
+                let line = line.trim_end_matches(['\r', '\n']);
+                if let Some(part) = line.strip_prefix("data:") {
+                    data.push_str(part.strip_prefix(' ').unwrap_or(part));
+                    data.push('\n');
+                } else if line.is_empty() {
+                    if let Ok(message) = serde_json::from_str::<Value>(data.trim()) {
+                        if message["id"].as_u64() == Some(id) && message.get("method").is_none() {
+                            return answer(&message);
+                        }
+                    }
+                    data.clear();
+                }
+            }
+        }
+        Err("the server closed the connection".into())
+    }
+}
+
+/// The result of a JSON-RPC answer, or its error message.
+fn answer(message: &Value) -> Result<Value, String> {
+    match message.get("error") {
+        Some(error) => Err(error["message"].as_str().unwrap_or("the server answered with an error").to_string()),
+        None => Ok(message["result"].clone()),
+    }
+}
+
+/// One server.
 struct Client {
     name: String,
+    transport: Transport,
+    next_id: AtomicU64,
+}
+
+enum Transport {
+    Process(Process),
+    Http(Http),
+}
+
+/// A server running as a child process.
+struct Process {
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     pending: Pending,
-    next_id: AtomicU64,
     child: tokio::sync::Mutex<Child>,
 }
 
-impl Client {
+impl Process {
     async fn send(&self, message: &Value) -> Result<(), String> {
         let mut line = message.to_string();
         line.push('\n');
@@ -41,18 +143,31 @@ impl Client {
         stdin.flush().await.map_err(|e| e.to_string())
     }
 
+}
+
+impl Client {
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params })).await
+        let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        match &self.transport {
+            Transport::Process(process) => process.send(&message).await,
+            Transport::Http(http) => http.post(&message, None).await.map(|_| ()),
+        }
     }
 
     async fn request(&self, method: &str, params: Value, timeout: Duration, cancel: Option<&CancellationToken>) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        if let Err(error) = self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
-            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return Err(error);
-        }
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let exchange = async {
+            match &self.transport {
+                Transport::Http(http) => http.post(&message, Some(id)).await,
+                Transport::Process(process) => {
+                    let (tx, rx) = oneshot::channel();
+                    process.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+                    process.send(&message).await?;
+                    rx.await.map_err(|_| "the server closed the connection".to_string()).and_then(|r| r)
+                }
+            }
+        };
         let interrupted = async {
             match cancel {
                 Some(token) => token.cancelled().await,
@@ -60,12 +175,14 @@ impl Client {
             }
         };
         let outcome = tokio::select! {
-            answer = rx => answer.map_err(|_| "the server closed the connection".to_string()).and_then(|r| r),
+            answer = exchange => answer,
             _ = tokio::time::sleep(timeout) => Err(format!("{method} did not finish within {} s", timeout.as_secs())),
             _ = interrupted => Err("interrupted by the user".to_string()),
         };
         if outcome.is_err() {
-            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            if let Transport::Process(process) = &self.transport {
+                process.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            }
             // Tell the server it may stop working on it.
             let _ = self.notify("notifications/cancelled", json!({ "requestId": id, "reason": "the agent stopped waiting" })).await;
         }
@@ -95,6 +212,16 @@ fn shell_quote(argument: &str) -> String {
 }
 
 async fn start_server(config: &Value, env: &[(String, String)], cwd: &Path) -> Result<(Client, Vec<(String, String, Value)>, bool), String> {
+    let client = if config["url"].as_str().is_some_and(|u| !u.trim().is_empty()) {
+        let name = config["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("server").to_string();
+        Client { name, transport: Transport::Http(Http::new(config)?), next_id: AtomicU64::new(1) }
+    } else {
+        start_process(config, env, cwd)?
+    };
+    list_tools(client, config).await
+}
+
+fn start_process(config: &Value, env: &[(String, String)], cwd: &Path) -> Result<Client, String> {
     let command = config["command"].as_str().filter(|c| !c.trim().is_empty()).ok_or("the server has no command")?;
     let args: Vec<String> = config["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string)).collect();
     // Servers run like the agent's shell commands: its environment plus what the server's settings add.
@@ -127,7 +254,8 @@ async fn start_server(config: &Value, env: &[(String, String)], cwd: &Path) -> R
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let pending: Pending = Arc::default();
-    let client = Client { name: config["name"].as_str().unwrap_or(command).to_string(), stdin: stdin.clone(), pending: pending.clone(), next_id: AtomicU64::new(1), child: tokio::sync::Mutex::new(child) };
+    let process = Process { stdin: stdin.clone(), pending: pending.clone(), child: tokio::sync::Mutex::new(child) };
+    let client = Client { name: config["name"].as_str().unwrap_or(command).to_string(), transport: Transport::Process(process), next_id: AtomicU64::new(1) };
 
     // What the server says: answers to our requests, and requests of its own (ping), which are answered here.
     tokio::spawn(async move {
@@ -166,6 +294,10 @@ async fn start_server(config: &Value, env: &[(String, String)], cwd: &Path) -> R
         }
     });
 
+    Ok(client)
+}
+
+async fn list_tools(client: Client, config: &Value) -> Result<(Client, Vec<(String, String, Value)>, bool), String> {
     let tools = tokio::time::timeout(START_TIMEOUT, async {
         client.request("initialize", json!({ "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": { "name": client.name, "version": "1.0.0" } }), START_TIMEOUT, None).await?;
         client.notify("notifications/initialized", json!({})).await?;
@@ -254,7 +386,16 @@ impl McpBridge {
     /// Stops every server.
     pub async fn shutdown(&self) {
         for client in &self.clients {
-            let mut child = client.child.lock().await;
+            let process = match &client.transport {
+                Transport::Process(process) => process,
+                Transport::Http(http) => {
+                    if let Some(session) = http.session() {
+                        let _ = http.client.delete(&http.url).header("Mcp-Session-Id", session).timeout(Duration::from_secs(5)).send().await;
+                    }
+                    continue;
+                }
+            };
+            let mut child = process.child.lock().await;
             // Through the shell (Windows) the server is a grandchild: the whole tree goes.
             if let Some(pid) = child.id() {
                 super::shell::kill_tree(pid);
@@ -267,6 +408,47 @@ impl McpBridge {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A Streamable HTTP server: JSON for the handshake, an event stream for tool calls, a session id to send back.
+    #[tokio::test]
+    async fn a_remote_server_is_reached_over_http_with_its_headers() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        let handler = |headers: HeaderMap, body: String| async move {
+            if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer k") {
+                return (StatusCode::UNAUTHORIZED, "Missing key").into_response();
+            }
+            let message: Value = serde_json::from_str(&body).unwrap();
+            let id = message["id"].clone();
+            let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+            match message["method"].as_str().unwrap_or("") {
+                "initialize" => ([("content-type", "application/json"), ("mcp-session-id", "s1")], reply(json!({}))).into_response(),
+                _ if headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) != Some("s1") => StatusCode::BAD_REQUEST.into_response(),
+                "tools/list" => ([("content-type", "application/json")], reply(json!({ "tools": [{ "name": "echo" }] }))).into_response(),
+                "tools/call" => {
+                    let note = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#;
+                    let events = format!("event: message\r\ndata: {note}\r\n\r\nevent: message\r\ndata: {}\r\n\r\n", reply(json!({ "content": [{ "type": "text", "text": "over http" }] })));
+                    ([("content-type", "text/event-stream")], events).into_response()
+                }
+                _ => StatusCode::ACCEPTED.into_response(),
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().route("/mcp", axum::routing::post(handler))).await.unwrap() });
+
+        let dir = std::env::temp_dir();
+        let good = json!({ "id": "r", "name": "Remote", "url": url, "headers": { "Authorization": "Bearer k" }, "enabled": true });
+        let bridge = McpBridge::start(&[good], &[], &dir, &[]).await;
+        assert_eq!(bridge.failures, Vec::<String>::new());
+        let (ok, text) = bridge.call("echo", &json!({}), Duration::from_secs(10), &CancellationToken::new()).await;
+        assert_eq!((ok, text.as_str()), (true, "over http"));
+        bridge.shutdown().await;
+
+        let refused = json!({ "id": "n", "name": "NoKey", "url": url, "enabled": true });
+        let bridge = McpBridge::start(&[refused], &[], &dir, &[]).await;
+        assert!(bridge.failures[0].starts_with("NoKey: HTTP 401: Missing key"), "{:?}", bridge.failures);
+    }
 
     /// A small MCP server written in Node (the tests are skipped where Node is missing).
     pub(crate) fn fake_server(dir: &Path, name: &str, tools: usize) -> Option<Value> {

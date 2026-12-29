@@ -28,6 +28,10 @@ export interface McpServerConfig {
   command: string;
   args?: string[];
   env?: Record<string, string>;
+  /** A server reached over HTTP (Streamable HTTP) instead of started as a command; `command` is empty then. */
+  url?: string;
+  /** Sent with every request to `url`, such as Authorization. */
+  headers?: Record<string, string>;
   enabled: boolean;
   /**
    * How the server's tools reach the model: 'direct' lists them all, 'deferred' hides them until the model finds them
