@@ -47,7 +47,7 @@ The UI shows an orange mark and a **Rust** badge next to the name, and the tab i
 ## What Arzeno does
 
 - **Works like a senior engineer in your repo.** Plans multi-step work with a visible task list, reads files before editing them, searches with ripgrep, runs real shell commands (foreground and background) and verifies its work with your own test and build commands.
-- **You stay in control.** Every edit shows its diff before you approve it: **Yes**, **Yes for this session** (all file edits, or every `npm test`), or **No**, and tell it what to do instead. Read-only actions run without interrupting you. Permission rules and command safety rules apply on top.
+- **You stay in control.** Every edit shows its diff before you approve it: **Yes**, **Yes for this session** (all file edits, or every `npm test`), or **No**, and tell it what to do instead. Read-only actions run without interrupting you. Permission rules apply on top. Destructive commands (Docker removals, `terraform destroy`, `sudo`, deleting a drive…) ask every time in a red card, whatever the rules and auto-approve say; the worst ones are confirmed twice.
 - **Plan mode.** Arzeno investigates read-only and hands you a plan; approve it and it implements in the same turn.
 - **Asks when it should.** Questions appear as cards with options in the chat, not as guesses.
 - **Parallel sub-agents.** Independent investigations run at the same time, each in its own card with live progress.

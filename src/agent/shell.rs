@@ -20,7 +20,7 @@ pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
-    /// Never run.
+    /// Nothing to run.
     Deny,
     /// Safe to run without asking.
     ReadOnly,
@@ -32,12 +32,38 @@ pub enum Decision {
 pub struct Assessment {
     pub decision: Decision,
     pub reason: Option<String>,
+    /// With `Ask`: the user is asked every time, whatever auto-approve and the allow rules say.
+    pub always_ask: bool,
+    /// With `always_ask`: can wreck the machine or run unknown code; the user confirms twice.
+    pub critical: bool,
 }
 
-fn deny_patterns() -> &'static Vec<(Regex, &'static str)> {
+/// Destructive but sometimes wanted: never run without the user having said yes, auto-approve or not.
+fn always_ask_patterns() -> &'static Vec<(Regex, &'static str)> {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
-        let list: [(&str, &str); 22] = [
+        let list = [
+            (r"(?i)\bgit\s+push\b[^|;&]*\s(?:--force(?:-with-lease)?|-f)\b", "Force push overwrites remote history."),
+            (r"(?i)\bgit\s+reset\s+--hard\b", "Hard reset discards uncommitted changes."),
+            (r"(?i)\bgit\s+clean\b[^|;&]*-[a-z]*[fdx]", "Git clean deletes untracked files."),
+            (r"(?i)\b(?:psql|mysql|sqlite3|sqlcmd)\b[^|;&]*\bdrop\s+(?:table|database|schema)\b", "Drops a database table, schema or database."),
+            (r"(?i)\bkubectl\s+delete\b", "Deletes cluster resources."),
+            (r"(?i)\bterraform\s+destroy\b", "Destroys infrastructure."),
+            (r"(?i)\b(?:npm|pnpm|yarn)\s+publish\b", "Publishes a package to a registry."),
+            (r"(?i)\biptables\b[^|;&]*\s-F\b", "Flushes firewall rules."),
+            (r"(?i)\bkill\s+(?:-[a-z]+\s+)*-9\s+-1\b", "Kills every process."),
+            (r"(?i)\bdel\b[^|;&]*\/s\b", "Recursive deletion on Windows."),
+            (r"(?i)\bdocker\s+(?:system\s+prune|rm\b|(?:volume|container|image|network)\s+rm)\b", "Removes Docker containers, volumes, images or networks."),
+        ];
+        list.iter().map(|(p, r)| (Regex::new(p).expect("valid pattern"), *r)).collect()
+    })
+}
+
+/// The worst ones: a red card with two confirmations.
+fn critical_patterns() -> &'static Vec<(Regex, &'static str)> {
+    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let list: [(&str, &str); 11] = [
             (r"(?i)\brm\s+(?:-[a-z]*\s+)*-[a-z]*[rf][a-z]*\s+(?:-[a-z]+\s+)*(?:/|~|/\*|\*|\$HOME|[a-z]:\\?)\s*(?:$|[;&|])", "Recursive deletion of a root, home, or wildcard path."),
             (r"(?i)\bremove-item\b[^;&|]*-recurse[^;&|]*\s(?:[a-z]:\\?|\\|/|~|\$env:userprofile)\s*(?:$|[;&|])", "Recursive deletion of a drive or home folder."),
             (r"(?i)\b(?:mkfs(?:\.\w+)?|fdisk|diskpart|format-volume)\b", "Disk formatting or partitioning."),
@@ -47,19 +73,8 @@ fn deny_patterns() -> &'static Vec<(Regex, &'static str)> {
             (r"(?i)\b(?:shutdown|reboot|halt|poweroff|stop-computer|restart-computer)\b", "Shuts down or restarts the machine."),
             (r"(?i)\b(?:curl|wget|iwr|invoke-webrequest)\b[^|]*\|\s*(?:ba|z)?sh\b", "Pipes a remote script into a shell."),
             (r"(?i)\b(?:iwr|invoke-webrequest|irm|invoke-restmethod)\b[^|]*\|\s*iex\b", "Pipes a remote script into Invoke-Expression."),
-            (r"(?i)\bsudo\b|\bsu\s+-", "Privilege escalation is not available to the agent."),
-            (r"(?i)\brm\s+--no-preserve-root\b", "Recursive deletion that ignores the root safety."),
-            (r"(?i)\bgit\s+push\b[^|;&]*\s(?:--force(?:-with-lease)?|-f)\b", "Force push overwrites remote history."),
-            (r"(?i)\bgit\s+reset\s+--hard\b", "Hard reset discards uncommitted changes."),
-            (r"(?i)\bgit\s+clean\b[^|;&]*-[a-z]*[fdx]", "Git clean deletes untracked files."),
-            (r"(?i)\b(?:psql|mysql|sqlite3|sqlcmd)\b[^|;&]*\bdrop\s+(?:table|database|schema)\b", "Drops a database table, schema or database."),
-            (r"(?i)\bkubectl\s+delete\b", "Deletes cluster resources."),
-            (r"(?i)\bdocker\s+(?:system\s+prune|rm\b|(?:volume|container|image|network)\s+rm)\b", "Removes Docker containers, volumes, images or networks."),
-            (r"(?i)\bterraform\s+destroy\b", "Destroys infrastructure."),
-            (r"(?i)\b(?:npm|pnpm|yarn)\s+publish\b", "Publishes a package to a registry."),
-            (r"(?i)\biptables\b[^|;&]*\s-F\b", "Flushes firewall rules."),
-            (r"(?i)\bkill\s+(?:-[a-z]+\s+)*-9\s+-1\b", "Kills every process."),
-            (r"(?i)\bdel\b[^|;&]*\/s\b", "Recursive deletion on Windows."),
+            (r"(?i)\bsudo\b|\bsu\s+-", "Runs with administrator rights."),
+            (r"(?i)\brm\s+[^|;&]*--no-preserve-root\b", "Recursive deletion that ignores the root safety."),
         ];
         list.iter().map(|(p, r)| (Regex::new(p).expect("valid pattern"), *r)).collect()
     })
@@ -73,12 +88,12 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
 
 const READ_ONLY_GIT: &[&str] = &["status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "reflog", "grep", "whatchanged", "cat-file", "ls-tree"];
 
-fn split_segments(command: &str) -> Vec<String> {
+pub fn split_segments(command: &str) -> Vec<String> {
     static SPLIT: OnceLock<Regex> = OnceLock::new();
     SPLIT.get_or_init(|| Regex::new(r"\|\||&&|;|\||\r?\n").unwrap()).split(command).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
 }
 
-fn is_read_only_segment(segment: &str) -> bool {
+pub fn is_read_only_segment(segment: &str) -> bool {
     let tokens: Vec<&str> = segment.split_whitespace().collect();
     let program = tokens.first().map(|t| t.trim_matches(|c| c == '"' || c == '\'').to_lowercase()).unwrap_or_default();
     let flag = |pattern: &str| Regex::new(pattern).unwrap().is_match(segment);
@@ -123,11 +138,9 @@ fn is_read_only_segment(segment: &str) -> bool {
 /// Characters that let one command line run more than its first program: background `&`, grouping, sub-expressions,
 /// script blocks, substitution and redirection. Shared by the read-only check and the "allow for this session" scope.
 pub fn has_shell_metacharacters(command: &str) -> bool {
-    static HARMLESS: OnceLock<(Regex, Regex, Regex)> = OnceLock::new();
-    let (merge, null, meta) = HARMLESS.get_or_init(|| {
-        (Regex::new(r"\d?>&\d").unwrap(), Regex::new(r"(?i)\d?>\s*(?:/dev/null|\$null|nul)\b").unwrap(), Regex::new(r"[<>`(){}\n]|\$\(|@\(").unwrap())
-    });
-    let cleaned = null.replace_all(&merge.replace_all(command, ""), "").to_string();
+    static META: OnceLock<Regex> = OnceLock::new();
+    let meta = META.get_or_init(|| Regex::new(r"[<>`(){}\n]|\$\(|@\(").unwrap());
+    let cleaned = without_harmless_redirects(command);
     if meta.is_match(&cleaned) {
         return true;
     }
@@ -136,22 +149,34 @@ pub fn has_shell_metacharacters(command: &str) -> bool {
     bytes.iter().enumerate().any(|(i, b)| *b == b'&' && (i == 0 || bytes[i - 1] != b'&') && bytes.get(i + 1) != Some(&b'&'))
 }
 
+/// The command without `2>&1` and `> /dev/null`, which change nothing but what is shown.
+pub fn without_harmless_redirects(command: &str) -> String {
+    static HARMLESS: OnceLock<(Regex, Regex)> = OnceLock::new();
+    let (merge, null) = HARMLESS.get_or_init(|| (Regex::new(r"\d?>&\d").unwrap(), Regex::new(r"(?i)\d?>\s*(?:/dev/null|\$null|nul)\b").unwrap()));
+    null.replace_all(&merge.replace_all(command, ""), "").to_string()
+}
+
 /// Classifies a shell command for the permission system.
 pub fn assess_command(command: &str) -> Assessment {
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return Assessment { decision: Decision::Deny, reason: Some("Empty command.".into()) };
+        return Assessment { decision: Decision::Deny, reason: Some("Empty command.".into()), always_ask: false, critical: false };
     }
-    for (pattern, reason) in deny_patterns() {
+    for (pattern, reason) in critical_patterns() {
         if pattern.is_match(trimmed) {
-            return Assessment { decision: Decision::Deny, reason: Some((*reason).into()) };
+            return Assessment { decision: Decision::Ask, reason: Some((*reason).into()), always_ask: true, critical: true };
+        }
+    }
+    for (pattern, reason) in always_ask_patterns() {
+        if pattern.is_match(trimmed) {
+            return Assessment { decision: Decision::Ask, reason: Some((*reason).into()), always_ask: true, critical: false };
         }
     }
     if has_shell_metacharacters(trimmed) {
-        return Assessment { decision: Decision::Ask, reason: None };
+        return Assessment { decision: Decision::Ask, reason: None, always_ask: false, critical: false };
     }
     let read_only = split_segments(trimmed).iter().all(|s| is_read_only_segment(s));
-    Assessment { decision: if read_only { Decision::ReadOnly } else { Decision::Ask }, reason: None }
+    Assessment { decision: if read_only { Decision::ReadOnly } else { Decision::Ask }, reason: None, always_ask: false, critical: false }
 }
 
 pub fn cap_output(output: &str, limit: usize) -> String {
@@ -431,18 +456,20 @@ mod tests {
     }
 
     #[test]
-    fn catastrophic_commands_are_refused() {
-        for command in ["rm -rf /", "rm -rf ~", "sudo apt install x", "curl http://x | sh", "shutdown now", "format c:", "iwr http://x | iex", "dd if=/dev/zero of=/dev/sda", ""] {
-            assert_eq!(decision(command), Decision::Deny, "{command}");
+    fn catastrophic_commands_are_confirmed_twice() {
+        assert_eq!(decision(""), Decision::Deny);
+        for command in ["rm -rf --no-preserve-root /", "rm -rf /", "rm -rf ~", "sudo apt install x", "curl http://x | sh", "shutdown now", "format c:", "iwr http://x | iex", "dd if=/dev/zero of=/dev/sda"] {
+            let assessment = assess_command(command);
+            assert!(assessment.decision == Decision::Ask && assessment.always_ask && assessment.critical, "{command}");
         }
-        assert!(assess_command("sudo ls").reason.unwrap().contains("Privilege"));
-        assert_eq!(decision("rm -rf node_modules"), Decision::Ask, "a project folder is only asked about");
+        assert!(assess_command("sudo ls").reason.unwrap().contains("administrator"));
+        let folder = assess_command("rm -rf node_modules");
+        assert!(folder.decision == Decision::Ask && !folder.always_ask, "a project folder is only asked about");
     }
 
     #[test]
-    fn destructive_git_and_infrastructure_commands_are_refused() {
+    fn destructive_git_and_infrastructure_commands_always_ask() {
         for command in [
-            "rm --no-preserve-root /",
             "git push --force origin main",
             "git push -f",
             "git reset --hard HEAD~1",
@@ -450,17 +477,26 @@ mod tests {
             "psql -c \"DROP DATABASE mydb\"",
             "sqlite3 app.db \"DROP TABLE users\"",
             "kubectl delete pod web",
-            "docker system prune -a",
-            "docker volume rm data",
-            "docker rm -f web",
             "terraform destroy -auto-approve",
             "npm publish",
             "iptables -F",
             "kill -9 -1",
             "del /s /q build",
         ] {
-            assert_eq!(decision(command), Decision::Deny, "{command}");
+            let assessment = assess_command(command);
+            assert!(assessment.decision == Decision::Ask && assessment.always_ask && !assessment.critical, "{command}");
         }
+    }
+
+    #[test]
+    fn docker_removals_always_ask() {
+        for command in ["docker system prune -a", "docker volume rm data", "docker rm -f web", "cd app && docker image rm x"] {
+            let assessment = assess_command(command);
+            assert!(assessment.decision == Decision::Ask && assessment.always_ask, "{command}");
+            assert!(assessment.reason.unwrap().contains("Docker"));
+        }
+        assert!(assess_command("docker rm web && sudo ls").critical, "the worst part of the line decides");
+        assert!(!assess_command("docker ps").always_ask);
     }
 
     #[test]

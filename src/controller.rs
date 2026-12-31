@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::server::updates;
 use crate::agent::memory::{MemoryStore, MemoryTarget};
 use crate::agent::run::{Agent, AgentOptions, Approval, ApprovalMeta, Host};
-use crate::agent::shell::BackgroundShells;
+use crate::agent::shell::{has_shell_metacharacters, is_read_only_segment, split_segments, without_harmless_redirects, BackgroundShells};
 use crate::config::{agent_environment, ServerConfig};
 use crate::provider::{complete, estimate_tokens, ChatRequest, ProviderError};
 use crate::settings::{active_provider, context_window, normalize, output_token_budget, ProviderConfig, SettingsStore};
@@ -72,7 +72,6 @@ struct St {
     auto_approve: bool,
     skip_all: bool,
     session_allows: HashSet<String>,
-    draft: (String, Value),
     /// Cards the agent waits on, shown again to a page that opens later.
     pending_prompts: Vec<(String, Value, String)>,
 }
@@ -101,6 +100,7 @@ struct Inner {
     runs: Mutex<HashMap<String, Run>>,
     /// Set once the project's history was deleted or the project trashed: whoever still holds this writes nothing.
     retired: std::sync::atomic::AtomicBool,
+    save_waiting: std::sync::atomic::AtomicBool,
     /// Stops the next-prompt suggestion still being written for a conversation: it holds the agent of that conversation.
     suggestions: Mutex<HashMap<String, CancellationToken>>,
     guidance: Mutex<HashMap<String, Arc<Mutex<Vec<String>>>>>,
@@ -150,6 +150,24 @@ fn retain(events: &mut Vec<Value>) {
     if events.len() > EVENTS_KEPT {
         events.drain(..events.len() - EVENTS_KEPT);
     }
+}
+
+/// The conversations that are stored: the ones used last, and always those in `in_use` (open, or with a running agent),
+/// however old. Their order stays as it is.
+fn conversations_to_keep(conversations: &[Value], in_use: &[String]) -> Vec<Value> {
+    if conversations.len() <= CONVERSATIONS_KEPT {
+        return conversations.to_vec();
+    }
+    let mut kept: HashSet<String> = in_use.iter().cloned().collect();
+    let mut recent: Vec<&Value> = conversations.iter().collect();
+    recent.sort_by_key(|c| std::cmp::Reverse(c["updatedAt"].as_u64().unwrap_or(0)));
+    for conversation in recent {
+        if kept.len() >= CONVERSATIONS_KEPT {
+            break;
+        }
+        kept.insert(text(conversation, "id"));
+    }
+    conversations.iter().filter(|c| kept.contains(&text(c, "id"))).cloned().collect()
 }
 
 fn conversation_list(conversations: &[Value]) -> Vec<Value> {
@@ -251,8 +269,8 @@ impl Controller {
         let active = wanted.filter(|id| conversations.iter().any(|c| c["id"] == id.as_str())).unwrap_or_else(|| text(conversations.last().unwrap(), "id"));
         let mode = ctx.state.get::<String>("arzeno.selectedMode").unwrap_or_else(|| "agent".into());
         let (events, _) = broadcast::channel(1024);
-        let st = St { auto_approve: settings["autoApproveTools"] == json!(true), settings, conversations, active, mode, status: "idle".into(), skip_all: false, session_allows: HashSet::new(), draft: (String::new(), json!([])), pending_prompts: Vec::new() };
-        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), lives: Mutex::new(HashMap::new()), last_stream_context: Mutex::new(std::time::Instant::now()), pick_cancel: Mutex::new(None), runs: Mutex::new(HashMap::new()), retired: Default::default(), suggestions: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
+        let st = St { auto_approve: settings["autoApproveTools"] == json!(true), settings, conversations, active, mode, status: "idle".into(), skip_all: false, session_allows: HashSet::new(), pending_prompts: Vec::new() };
+        Self { inner: Arc::new(Inner { name, root, workspace_id, ctx, events, st: Mutex::new(st), prompts: Mutex::new(HashMap::new()), agents: Mutex::new(HashMap::new()), lives: Mutex::new(HashMap::new()), last_stream_context: Mutex::new(std::time::Instant::now()), pick_cancel: Mutex::new(None), runs: Mutex::new(HashMap::new()), retired: Default::default(), save_waiting: Default::default(), suggestions: Mutex::new(HashMap::new()), guidance: Mutex::new(HashMap::new()), mcp: tokio::sync::Mutex::new((Value::Null, None)), checkpoints: Mutex::new(HashMap::new()), dialogs: Mutex::new(HashMap::new()) }) }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -348,7 +366,8 @@ impl Controller {
             }
             "user-message" => inner.start_run(&message),
             "draft-change" => {
-                inner.st.lock().unwrap().draft = (text(&message, "content"), message["attachments"].clone());
+                inner.set_draft(&text(&message, "content"), message["attachments"].clone());
+                inner.persist_soon();
             }
             "agent-guidance" => inner.add_guidance(&message),
             "new-conversation" => inner.new_conversation(),
@@ -359,6 +378,7 @@ impl Controller {
                     inner.st.lock().unwrap().active = id;
                     inner.persist();
                     inner.emit(inner.conversation_message());
+                    inner.emit(inner.draft_message());
                     inner.emit(inner.list_message());
                     inner.emit(inner.status_message());
                     inner.emit(inner.work_message());
@@ -613,14 +633,41 @@ impl Inner {
         st.conversations.iter_mut().find(|c| c["id"] == id).map(change)
     }
 
+    /// What is typed but not sent, kept in its own conversation.
+    fn set_draft(&self, content: &str, attachments: Value) {
+        self.with_conversation(&self.active_id(), |c| {
+            c["draftContent"] = json!(content);
+            c["draftAttachments"] = if attachments.is_array() { attachments } else { json!([]) };
+        });
+    }
+
+    fn draft_message(&self) -> Value {
+        let (content, attachments) = self.with_conversation(&self.active_id(), |c| (text(c, "draftContent"), c["draftAttachments"].clone())).unwrap_or_default();
+        json!({ "type": "draft", "content": content, "attachments": if attachments.is_array() { attachments } else { json!([]) } })
+    }
+
+    /// Saves once the typing pauses, not on every key.
+    fn persist_soon(self: &Arc<Self>) {
+        if self.save_waiting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            inner.save_waiting.store(false, std::sync::atomic::Ordering::SeqCst);
+            inner.persist();
+        });
+    }
+
     fn persist(&self) {
         if self.retired.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        let mut in_use: Vec<String> = self.runs.lock().unwrap().keys().cloned().collect();
         let (list, active) = {
             let st = self.st.lock().unwrap();
-            let start = st.conversations.len().saturating_sub(CONVERSATIONS_KEPT);
-            (st.conversations[start..].to_vec(), st.active.clone())
+            in_use.push(st.active.clone());
+            (conversations_to_keep(&st.conversations, &in_use), st.active.clone())
         };
         self.ctx.state.update(&format!("arzeno.conversations.{}", self.workspace_id), Value::Array(list));
         self.ctx.state.update(&format!("arzeno.activeConversation.{}", self.workspace_id), json!(active));
@@ -776,6 +823,7 @@ impl Inner {
             self.st.lock().unwrap().active = id.to_string();
             self.persist();
             self.emit(self.conversation_message());
+            self.emit(self.draft_message());
             self.emit(self.list_message());
             self.emit(self.status_message());
             self.emit(self.work_message());
@@ -810,16 +858,16 @@ impl Inner {
         send(json!({ "type": "ready" }));
         send(json!({ "type": "host-info", "kind": "web", "workspace": self.root.to_string_lossy() }));
         send(self.projects_message());
-        let (mode, settings, draft, pending) = {
+        let (mode, settings, pending) = {
             let st = self.st.lock().unwrap();
-            (st.mode.clone(), st.settings.clone(), st.draft.clone(), st.pending_prompts.iter().map(|(_, m, _)| m.clone()).collect::<Vec<_>>())
+            (st.mode.clone(), st.settings.clone(), st.pending_prompts.iter().map(|(_, m, _)| m.clone()).collect::<Vec<_>>())
         };
         send(json!({ "type": "selected-mode", "mode": mode }));
         send(json!({ "type": "settings", "settings": settings }));
         send(self.conversation_message());
         send(self.work_message());
         send(self.status_message());
-        send(json!({ "type": "draft", "content": draft.0, "attachments": if draft.1.is_array() { draft.1 } else { json!([]) } }));
+        send(self.draft_message());
         send(self.context_info());
         // The agent is still waiting for these answers: a page that opens later gets the cards again.
         for card in pending {
@@ -853,7 +901,7 @@ impl Inner {
             }
         }
         self.persist();
-        for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
+        for message in [self.conversation_message(), self.draft_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
             self.emit(message);
         }
     }
@@ -878,7 +926,7 @@ impl Inner {
         self.ctx.shells.kill_owned(&self.shell_owner(id));
         self.agents.lock().unwrap().remove(id);
         self.persist();
-        for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
+        for message in [self.conversation_message(), self.draft_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
             self.emit(message);
         }
     }
@@ -974,10 +1022,10 @@ impl Inner {
         {
             let mut st = self.st.lock().unwrap();
             st.skip_all = false;
-            st.draft = (String::new(), json!([]));
             st.mode = mode.clone();
             st.status = "thinking".into();
         }
+        self.set_draft("", json!([]));
         let mut user = json!({ "role": "user", "content": content });
         if !attachments.is_empty() {
             user["references"] = Value::Array(attachments.clone());
@@ -1301,7 +1349,7 @@ impl Inner {
         self.cancel_suggestion(conversation);
         self.agents.lock().unwrap().remove(conversation);
         self.persist();
-        for message in [self.conversation_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
+        for message in [self.conversation_message(), self.draft_message(), self.list_message(), self.status_message(), self.work_message(), self.context_info()] {
             self.emit(message);
         }
     }
@@ -1557,27 +1605,9 @@ impl Inner {
 
     // ===== Approvals =====
 
-    /// Rules the user set in Settings: `{ tool, matcher?, decision }`; a `deny` wins over everything.
     fn rule_for(&self, tool: &str, parameters: &Value) -> Option<String> {
-        let settings = self.st.lock().unwrap().settings.clone();
-        let subject = ["command", "file_path", "filePath", "filename", "path", "url", "cwd"].iter().find_map(|key| parameters[*key].as_str()).unwrap_or("");
-        let mut found: Option<String> = None;
-        for rule in settings["permissionRules"].as_array().into_iter().flatten() {
-            let tool_ok = rule["tool"].as_str().map(|t| t == "*" || t.eq_ignore_ascii_case(tool)).unwrap_or(false);
-            let matcher_ok = match rule["matcher"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
-                Some(m) => matches_rule(m, subject) || (rule["decision"] == "deny" && matches_anywhere(m, subject)),
-                None => true,
-            };
-            if !(tool_ok && matcher_ok) {
-                continue;
-            }
-            match rule["decision"].as_str() {
-                Some("deny") => return Some("deny".into()),
-                Some(d) if found.is_none() || d == "ask" => found = Some(d.to_string()),
-                _ => {}
-            }
-        }
-        found
+        let rules = self.st.lock().unwrap().settings["permissionRules"].as_array().cloned().unwrap_or_default();
+        decide_by_rules(&rules, tool, parameters)
     }
 
     async fn decide_approval(&self, conversation: &str, tool: &str, parameters: &Value, meta: &ApprovalMeta) -> Approval {
@@ -1600,7 +1630,12 @@ impl Inner {
             let st = self.st.lock().unwrap();
             (st.auto_approve, st.skip_all, meta.scope.as_ref().map(|(key, _)| st.session_allows.contains(key)).unwrap_or(false))
         };
-        if !always_ask {
+        // A destructive command asks every time: no rule, session grant or auto-approve answers for the user.
+        if meta.risk.is_some() {
+            if skip_all {
+                return no;
+            }
+        } else if !always_ask {
             if auto || rule.as_deref() == Some("allow") || allowed {
                 return yes;
             }
@@ -1619,6 +1654,7 @@ impl Inner {
             "toolName": tool,
             "parameters": if tool == "run_terminal" { json!({ "command": parameters["command"], "description": parameters["description"], "cwd": parameters["cwd"] }) } else { Value::Null },
             "scopeKey": meta.scope.as_ref().map(|s| s.0.clone()), "scopeLabel": meta.scope.as_ref().map(|s| s.1.clone()),
+            "risk": meta.risk.as_ref().map(|r| json!({ "critical": r.critical, "reason": r.reason })),
             "description": if meta.description.is_empty() { "No parameters".to_string() } else { meta.description.clone() }
         });
         match self.ask(conversation, &id, card).await {
@@ -1635,6 +1671,61 @@ impl Inner {
         self.emit(card);
         rx.await.unwrap_or(Answer::Approval(Approval::default()))
     }
+}
+
+/// Rules the user set in Settings: `{ tool, matcher?, decision }`; a `deny` wins over everything.
+///
+/// One command line can hold several commands (`npm test && rm -rf x`): an `allow` rule covers it only when it covers
+/// every one of them, while a `deny` or `ask` rule applies as soon as one matches.
+fn decide_by_rules(rules: &[Value], tool: &str, parameters: &Value) -> Option<String> {
+    let subject = ["command", "file_path", "filePath", "filename", "path", "url", "cwd"].iter().find_map(|key| parameters[*key].as_str()).unwrap_or("");
+    let command = parameters["command"].as_str();
+    let mut found: Option<String> = None;
+    for rule in rules {
+        let tool_ok = rule["tool"].as_str().map(|t| t == "*" || t.eq_ignore_ascii_case(tool)).unwrap_or(false);
+        let matcher_ok = match rule["matcher"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) if command.is_some() && rule["decision"] == "allow" => allows_command(m, subject),
+            Some(m) => matches_rule(m, subject) || (rule["decision"] == "deny" && matches_anywhere(m, subject)) || (command.is_some() && command_parts(subject).any(|part| matches_rule(m, part))),
+            None => true,
+        };
+        if !(tool_ok && matcher_ok) {
+            continue;
+        }
+        match rule["decision"].as_str() {
+            Some("deny") => return Some("deny".into()),
+            Some(d) if found.is_none() || d == "ask" => found = Some(d.to_string()),
+            _ => {}
+        }
+    }
+    let Some(command) = command.filter(|c| found.is_none() && !has_shell_metacharacters(c.trim())) else { return found };
+    // Several commands, each allowed by a rule of its own (or only reading): the line is allowed.
+    let segments = split_segments(&without_harmless_redirects(command));
+    if segments.len() < 2 {
+        return None;
+    }
+    let allowed: Vec<bool> = segments.iter().map(|s| decide_by_rules(rules, tool, &json!({ "command": s })).as_deref() == Some("allow")).collect();
+    let covered = segments.iter().zip(&allowed).all(|(segment, allowed)| *allowed || is_read_only_segment(segment));
+    (covered && allowed.contains(&true)).then(|| "allow".to_string())
+}
+
+/// The commands of a line, cut at everything that can start another one.
+fn command_parts(command: &str) -> impl Iterator<Item = &str> {
+    command.split(|c| ";&|<>`(){}\r\n".contains(c)).map(str::trim)
+}
+
+/// Whether an allow rule covers the whole command line, not only its beginning: `*` stays within one command.
+fn allows_command(pattern: &str, command: &str) -> bool {
+    if pattern.chars().all(|c| c == '*') {
+        return !command.is_empty();
+    }
+    let line = without_harmless_redirects(command);
+    let line = line.trim();
+    if pattern.len() > 1 && pattern.starts_with('/') && pattern.ends_with('/') {
+        return !has_shell_metacharacters(line) && split_segments(line).len() == 1 && matches_rule(pattern, line);
+    }
+    // Operators written in the rule itself still match: `cd app && npm test*` allows just that.
+    let expression = format!("(?i)^{}$", pattern.split('*').map(regex::escape).collect::<Vec<_>>().join(r"[^;&|<>`(){}\r\n]*"));
+    regex::Regex::new(&expression).is_ok_and(|r| r.is_match(command.trim()) || r.is_match(line))
 }
 
 /// A matcher is a glob over the whole subject (`npm test*`, `src/**`), or a regular expression written `/.../`.
@@ -1933,6 +2024,44 @@ mod tests {
     }
 
     #[test]
+    fn an_allow_rule_covers_only_the_commands_it_names() {
+        let decide = |rules: Value, command: &str| super::decide_by_rules(rules.as_array().unwrap(), "run_terminal", &json!({ "command": command }));
+        let rule = |matcher: &str, decision: &str| json!({ "tool": "run_terminal", "matcher": matcher, "decision": decision });
+        for matcher in ["npm test*", "/^npm test/"] {
+            for tail in ["&& rm -rf x", "; rm -rf x", "| sh", "|| rm x", "& rm x", "\nrm x", "$(rm x)", "`rm x`", "> src/a.ts", "-- (rm x)"] {
+                assert_eq!(decide(json!([rule(matcher, "allow")]), &format!("npm test {tail}")), None, "{matcher}: {tail}");
+            }
+            for command in ["npm test", "npm test -- --run", "npm test 2>&1", "npm test > /dev/null", "npm test | tail -5", "npm test && git status"] {
+                assert_eq!(decide(json!([rule(matcher, "allow")]), command).as_deref(), Some("allow"), "{matcher}: {command}");
+            }
+        }
+        let several = json!([rule("npm test*", "allow"), rule("npm run build", "allow"), rule("cd app && make*", "allow")]);
+        assert_eq!(decide(several.clone(), "npm test && npm run build").as_deref(), Some("allow"));
+        assert_eq!(decide(several.clone(), "cd app && make all").as_deref(), Some("allow"));
+        assert_eq!(decide(several, "cd app && make all && rm x"), None);
+        assert_eq!(decide(json!([rule("*", "allow")]), "a && b > c").as_deref(), Some("allow"));
+        for command in ["rm x", "ls && rm x", "echo $(rm x)"] {
+            assert_eq!(decide(json!([rule("*", "allow"), rule("rm x", "deny")]), command).as_deref(), Some("deny"), "{command}");
+            assert_eq!(decide(json!([rule("*", "allow"), rule("rm x", "ask")]), command).as_deref(), Some("ask"), "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_docker_removal_asks_even_with_auto_approve_and_an_allow_rule() {
+        let (base, _) = fake_server(vec![tool_reply(vec![("c1", "run_terminal", json!({ "command": "docker rm -f arzeno-test-no-such-container" }))]), text_reply("done")]).await;
+        let mut r = rig("docker", &base);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        r.controller.inner.st.lock().unwrap().settings["permissionRules"] = json!([{ "tool": "run_terminal", "decision": "allow" }]);
+        r.controller.handle(json!({ "type": "auto-approve-change", "enabled": true }), &tx).await;
+        r.controller.handle(json!({ "type": "user-message", "content": "go" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "approval-request").await;
+        let card = got.last().unwrap();
+        assert!(card["description"].as_str().unwrap().contains("Removes Docker"));
+        assert_eq!((card["risk"]["critical"].clone(), card["scopeKey"].clone()), (json!(false), Value::Null));
+    }
+
+    #[test]
     fn a_permission_matcher_is_an_anchored_glob_or_a_slashed_expression() {
         assert!(super::matches_rule("npm test", "npm test"));
         assert!(!super::matches_rule("npm test", "x; npm test"));
@@ -2189,6 +2318,34 @@ mod tests {
         r.controller.handle(json!({ "type": "test-provider", "provider": { "id": "bad", "type": "OpenAICompatible", "baseUrl": "http://127.0.0.1:9/v1", "model": "m" } }), &tx).await;
         wait_for(&mut r.events, &mut got, |e| e["type"] == "provider-status" && e["providerId"] == "bad" && e["state"] != "loading").await;
         assert_eq!(got.last().unwrap()["state"], "error");
+    }
+
+    #[tokio::test]
+    async fn a_draft_stays_in_its_own_conversation_and_is_saved() {
+        let mut r = rig("drafts", "http://127.0.0.1:9/v1");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let first = r.controller.inner.active_id();
+        r.controller.inner.with_conversation(&first, |c| c["title"] = json!("First"));
+        r.controller.handle(json!({ "type": "draft-change", "content": "half a thought", "attachments": [] }), &tx).await;
+        r.controller.handle(json!({ "type": "new-conversation" }), &tx).await;
+        let mut got = Vec::new();
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "draft").await;
+        assert_eq!(got.last().unwrap()["content"], "");
+        r.controller.handle(json!({ "type": "select-conversation", "id": first }), &tx).await;
+        wait_for(&mut r.events, &mut got, |e| e["type"] == "draft").await;
+        assert_eq!(got.last().unwrap()["content"], "half a thought");
+        let again = Controller::new("drafts".into(), r.root.clone(), r.ctx.clone());
+        assert_eq!(again.inner.draft_message()["content"], "half a thought");
+    }
+
+    #[test]
+    fn an_old_conversation_that_is_used_again_stays_stored() {
+        let mut all: Vec<Value> = (0..35).map(|n| json!({ "id": format!("c{n}"), "updatedAt": 1000 + n })).collect();
+        all[0]["updatedAt"] = json!(9000);
+        let kept: Vec<String> = conversations_to_keep(&all, &["c1".into()]).iter().map(|c| text(c, "id")).collect();
+        assert_eq!(kept.len(), CONVERSATIONS_KEPT);
+        assert_eq!(&kept[..3], ["c0", "c1", "c7"], "used last, in use, then the newest, in their own order");
+        assert_eq!(kept.last().unwrap(), "c34");
     }
 
     #[tokio::test]

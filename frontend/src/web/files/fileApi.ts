@@ -12,9 +12,10 @@ const base = (project: string) => `/api/projects/${encodeURIComponent(project)}`
 
 export const fileApi = {
   tree: (project: string, dir: string) => api<{ entries: TreeEntry[] }>('GET', `${base(project)}/tree?dir=${encodeURIComponent(dir)}`).then((result) => result.entries),
+  find: (project: string, query: string) => api<{ entries: TreeEntry[]; truncated: boolean }>('GET', `${base(project)}/find?q=${encodeURIComponent(query)}`),
   read: (project: string, path: string) => api<FileData>('GET', `${base(project)}/file?path=${encodeURIComponent(path)}`),
   write: (project: string, body: { path: string; content: string; etag: string | null; eol: 'lf' | 'crlf'; bom: boolean }) => api<{ etag: string; created: boolean }>('POST', `${base(project)}/file`, body),
-  operation: (project: string, body: { op: 'create-file' | 'mkdir' | 'rename' | 'delete'; path: string; to?: string }) => api('POST', `${base(project)}/fs`, body),
+  operation: (project: string, body: { op: 'create-file' | 'mkdir' | 'rename' | 'copy' | 'delete' | 'restore' | 'extract'; path: string; to?: string; trash?: string }) => api<{ trash?: string; folder?: string }>('POST', `${base(project)}/fs`, body),
   rawUrl: (project: string, path: string, download = false) => `${base(project)}/raw?path=${encodeURIComponent(path)}${download ? '&download=1' : ''}`,
 
   /** Sends one file as the request body (no multipart); 409 when it exists and `overwrite` is off. */

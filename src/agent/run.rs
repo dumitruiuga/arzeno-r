@@ -18,7 +18,7 @@ use super::redact::Redactor;
 use super::reread::RereadGuard;
 pub use super::context::{build_user_content, message_tokens, prepare_images, LiveContext};
 pub use super::exec::{format_todos, Executor, ToolResult};
-pub use super::host::{Approval, ApprovalMeta, Host};
+pub use super::host::{Approval, ApprovalMeta, Host, Risk};
 pub use super::output::{agent_temp_root, compact_tool_output_text, deferred_result_ids, spill_large_output};
 pub use super::overflow::context_overflow;
 use super::prompt::{build_system_prompt, PromptContext};
@@ -1556,6 +1556,7 @@ impl Agent {
     /// `None` when the call may run, else why not (the model reads it).
     async fn permission(&self, call: &ToolCall, mode: &str, host: &dyn Host) -> Option<String> {
         let mut read_only = is_read_only_tool(&call.name);
+        let mut risk: Option<Risk> = None;
         let browser_kind = (call.name == "browser").then(|| super::browser::action_kind(&call.parameters));
         if let Some(kind) = browser_kind {
             read_only = kind == super::browser::Kind::Read;
@@ -1566,6 +1567,9 @@ impl Agent {
             if assessment.decision == Decision::Deny {
                 return Some(format!("Command refused for safety: {}", assessment.reason.unwrap_or_default()));
             }
+            if assessment.always_ask {
+                risk = Some(Risk { critical: assessment.critical, reason: assessment.reason.clone().unwrap_or_default() });
+            }
             read_only = assessment.decision == Decision::ReadOnly && call.parameters["run_in_background"] != json!(true);
         }
         // Read-only modes may still look things up on the web (with the user's approval), but change nothing.
@@ -1575,6 +1579,11 @@ impl Agent {
         let mut meta = ApprovalMeta { read_only, description: describe_call(call), ..Default::default() };
         if !read_only {
             meta.scope = approval_scope(call);
+            if let Some(risk) = risk {
+                meta.description = format!("{}\n{}", risk.reason, meta.description);
+                meta.scope = None;
+                meta.risk = Some(risk);
+            }
             if call.name == "install_skill" {
                 // Installing code that steers the agent is never covered by a session grant.
                 meta.scope = None;
@@ -1586,6 +1595,9 @@ impl Agent {
         }
         let decision = host.approve(&call.name, &call.parameters, &meta).await;
         if decision.approved {
+            if meta.risk.is_some_and(|r| r.critical) {
+                self.executor.approve_critical(call.parameters["command"].as_str().unwrap_or("").trim());
+            }
             return None;
         }
         Some(match decision.feedback.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
@@ -2060,7 +2072,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn shell_commands_ask_unless_they_only_read() {
         let (base, _) = fake_server(vec![
-            tool_reply(vec![("c1", "run_terminal", json!({ "command": "git status" })), ("c2", "run_terminal", json!({ "command": "echo hi > out.txt" })), ("c3", "run_terminal", json!({ "command": "sudo rm -rf /" }))]),
+            tool_reply(vec![("c1", "run_terminal", json!({ "command": "git status" })), ("c2", "run_terminal", json!({ "command": "echo hi > out.txt" })), ("c3", "run_terminal", json!({ "command": "sudo arzeno-no-such-program" }))]),
             text_reply("done"),
         ])
         .await;
@@ -2069,10 +2081,10 @@ pub(crate) mod tests {
         run(&mut agent, &host, "run things", "agent").await;
         let approvals = host.approvals.lock().unwrap();
         let by_command: Vec<(bool, Option<String>)> = approvals.iter().map(|(_, m)| (m.read_only, m.scope.as_ref().map(|s| s.0.clone()))).collect();
-        assert_eq!(by_command.len(), 2, "the catastrophic command is refused without asking anyone");
+        assert_eq!(by_command.len(), 3);
+        assert!(approvals[2].1.risk.as_ref().is_some_and(|r| r.critical) && by_command[2].1.is_none(), "asked about, with no session grant");
         assert!(by_command[0].0 && !by_command[1].0);
         assert!(!root.join("out.txt").exists(), "the refused redirect did not run");
-        assert!(host.lines().iter().any(|l| l.contains("Command refused for safety: ")));
     }
 
     #[tokio::test]

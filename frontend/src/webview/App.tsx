@@ -1,5 +1,5 @@
 import type { MemoryState } from '../types/messages';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { SettingsPanel } from './SettingsPanel';
@@ -37,7 +37,18 @@ export interface AppProps {
 }
 
 
-export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
+/** What the user does that puts the end of a conversation in front of them, wherever they had scrolled to. */
+const SHOWS_THE_END = new Set<WebviewMessage['type']>(['user-message', 'agent-guidance', 'select-conversation', 'new-conversation', 'delete-conversation']);
+
+export const App: React.FC<AppProps> = ({ onMessage: send, layoutWidth }) => {
+  const shouldStickToBottom = useRef(true);
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  // The same function for the page's whole life, whatever the shell around it passes on each render.
+  const onMessage = useCallback((message: WebviewMessage) => {
+    if (SHOWS_THE_END.has(message.type)) shouldStickToBottom.current = true;
+    sendRef.current(message);
+  }, []);
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [status, setStatus] = useState<string>('idle');
   const [error, setError] = useState<string>('');
@@ -145,7 +156,6 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
   const [agentContextStats, setAgentContextStats] = useState<{ usedTokens: number; maxTokens: number; reservedTokens: number; messagesTokens: number; toolTokens: number; systemTokens: number } | undefined>(undefined);
   const [contextCopied, setContextCopied] = useState(false);
   const conversationRef = useRef<HTMLDivElement>(null);
-  const shouldStickToBottom = useRef(true);
   const [showScrollToEnd, setShowScrollToEnd] = useState(false);
   const [completionNotice, setCompletionNotice] = useState(false);
   const previousStatus = useRef(status);
@@ -294,6 +304,19 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
       setShowScrollToEnd(conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight > 80);
     }
   }, [timeline, pendingEdit, pendingQuestion, pendingPlan, error]);
+
+  // The view stays at the end also when what changes is a height: the composer growing, the phone's keyboard opening,
+  // an image or a table finishing its layout.
+  useEffect(() => {
+    const conversation = conversationRef.current;
+    if (!conversation || typeof ResizeObserver === 'undefined') return;
+    const follow = new ResizeObserver(() => { if (shouldStickToBottom.current) conversation.scrollTop = conversation.scrollHeight; });
+    const watch = () => { follow.disconnect(); follow.observe(conversation); for (const child of Array.from(conversation.children)) follow.observe(child); };
+    const children = new MutationObserver(watch);
+    children.observe(conversation, { childList: true });
+    watch();
+    return () => { follow.disconnect(); children.disconnect(); };
+  }, []);
 
   const handleConversationScroll = () => {
     const conversation = conversationRef.current;
@@ -520,6 +543,7 @@ export const App: React.FC<AppProps> = ({ onMessage, layoutWidth }) => {
             parameters: msg.parameters,
             scopeKey: msg.scopeKey,
             scopeLabel: msg.scopeLabel,
+            risk: msg.risk,
           });
           break;
         case 'question-request':

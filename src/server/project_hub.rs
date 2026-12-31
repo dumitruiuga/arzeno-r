@@ -20,6 +20,25 @@ const TRASH_RETENTION_DAYS: u64 = 7;
 const HIDDEN_KEY: &str = "web.hiddenProjects";
 const UNTRUSTED_KEY: &str = "web.untrustedProjects";
 
+/// When an entry of the trash was put there (milliseconds), from the end of its name: milliseconds, or an ISO time (the
+/// TypeScript server, which can share the folder). Not its modification time: a move keeps that, so an old project would
+/// look expired at once. None for anything else, which is left alone.
+fn trashed_at(entry: &str) -> Option<u64> {
+    if let Some((_, stamp)) = entry.rsplit_once('-') {
+        if stamp.len() == 13 && stamp.bytes().all(|b| b.is_ascii_digit()) {
+            return stamp.parse().ok();
+        }
+    }
+    static ISO: OnceLock<regex::Regex> = OnceLock::new();
+    let iso = ISO.get_or_init(|| regex::Regex::new(r"-(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$").unwrap());
+    let parts = iso.captures(entry)?;
+    let n = |i: usize| parts[i].parse::<i64>().unwrap_or(0);
+    // Days since 1970 of a date (years counted from March, so the leap day comes last).
+    let (year, month) = if n(2) <= 2 { (n(1) - 1, n(2) + 9) } else { (n(1), n(2) - 3) };
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + n(3) - 1 - 719_468;
+    u64::try_from((((days * 24 + n(4)) * 60 + n(5)) * 60 + n(6)) * 1000 + n(7)).ok()
+}
+
 /// Why a project could not be created or removed; `needs_token` names a host that refused a clone.
 #[derive(Debug)]
 pub struct ProjectError {
@@ -345,11 +364,15 @@ impl ProjectHub {
 
     /// Empties trash entries older than a week.
     pub fn purge_trash(&self) {
-        let Ok(entries) = std::fs::read_dir(self.root.join(TRASH_FOLDER)) else { return };
-        let limit = std::time::Duration::from_secs(TRASH_RETENTION_DAYS * 86_400);
+        let trash = self.root.join(TRASH_FOLDER);
+        // The agent can write here: a link in place of the trash must not empty the folder it points to.
+        if !std::fs::symlink_metadata(&trash).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(trash) else { return };
+        let oldest = crate::server::auth::now_ms().saturating_sub(TRASH_RETENTION_DAYS * 86_400_000);
         for entry in entries.flatten() {
-            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|age| age > limit).unwrap_or(false);
-            if old {
+            if trashed_at(&entry.file_name().to_string_lossy()).is_some_and(|since| since < oldest) {
                 let _ = std::fs::remove_dir_all(entry.path()).or_else(|_| std::fs::remove_file(entry.path()));
             }
         }
@@ -387,6 +410,23 @@ impl ProjectHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_trash_is_emptied_by_the_time_of_the_deletion() {
+        assert_eq!(trashed_at("site-2024-02-29T12-30-15-250Z"), Some(1_709_209_815_250));
+        assert_eq!(trashed_at("site-files-1709209815250"), Some(1_709_209_815_250));
+        assert_eq!(trashed_at("something-else"), None);
+        let dir = std::env::temp_dir().join(format!("arzeno-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let trash = dir.join(TRASH_FOLDER);
+        let now = crate::server::auth::now_ms();
+        let (fresh, expired) = (format!("a-{now}"), format!("b-{}", now - 8 * 86_400_000));
+        for name in [fresh.as_str(), expired.as_str(), "unknown"] {
+            std::fs::create_dir_all(trash.join(name)).unwrap();
+        }
+        ProjectHub::new(dir).purge_trash();
+        assert!(trash.join(&fresh).exists() && trash.join("unknown").exists() && !trash.join(&expired).exists());
+    }
 
     #[test]
     fn hub_lists_projects() {

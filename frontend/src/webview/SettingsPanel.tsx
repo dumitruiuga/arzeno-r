@@ -1,6 +1,6 @@
 import type { MemoryState } from '../types/messages';
-import React, { useEffect, useState } from 'react';
-import { LANGUAGE_OPTIONS, useI18n } from './i18n';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { LANGUAGE_OPTIONS, ThemeMode, useI18n } from './i18n';
 import { IconX } from './Icons';
 import { ConfirmModal, ConfirmRequest } from './ConfirmModal';
 import { DEFAULT_REDACTION, REDACTION_CATEGORIES, RedactionCategory, RedactionConfig } from '../types/settings';
@@ -115,7 +115,6 @@ const DraftField: React.FC<{ value: string; onText: (text: string) => void; plac
   const props = {
     className: 'settings-field',
     placeholder,
-    'aria-label': placeholder,
     value: draft ?? value,
     onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => { setDraft(event.target.value); onText(event.target.value); },
     onBlur: () => setDraft(undefined)
@@ -124,7 +123,7 @@ const DraftField: React.FC<{ value: string; onText: (text: string) => void; plac
 };
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, initialSettings, providerModels, storeItems, installedItems = [], memory, providerStatus = {}, storeUpdates = {}, storeStatus, updateInfo, onMessage, onClose }) => {
-  const { lang, setLang, t } = useI18n();
+  const { lang, setLang, theme, setTheme, t } = useI18n();
   const [activeCategory, setActiveCategory] = useState('interface');
   useEffect(() => {
     if (initialCategory) setActiveCategory(initialCategory);
@@ -164,6 +163,39 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
       setSettings(withStandardProviderUrls(initialSettings));
     }
   }, [initialSettings]);
+
+  const savedState = useMemo(() => JSON.stringify(initialSettings ? withStandardProviderUrls(initialSettings) : null), [initialSettings]);
+  const unsaved = JSON.stringify(settings) !== savedState;
+  const close = () => (unsaved
+    ? askRemove(t('settings.discardTitle'), t('settings.discardDetail'), t('settings.discard'), onClose)
+    : onClose());
+
+  // The search goes through every category at once and hides what does not have the words (labels, hints and options).
+  const [query, setQuery] = useState('');
+  const [matches, setMatches] = useState(true);
+  const content = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const has = (element?: Element | null) => words.every((word) => (element?.textContent || '').toLowerCase().includes(word));
+    let any = false;
+    for (const section of Array.from(content.current?.querySelectorAll('.settings-category') || [])) {
+      const whole = has(section.querySelector('.settings-category-heading'));
+      let shown = whole;
+      const items = Array.from(section.querySelectorAll('label, .provider-card, .provider-row, .settings-json-field, .store-card, .settings-section-action'));
+      for (const item of items) {
+        if (item.parentElement?.closest('.provider-card, .provider-row, .settings-json-field')) continue;
+        // A hint that follows its checkbox belongs to it.
+        const hint = item.nextElementSibling?.matches('.setting-hint-block') ? item.nextElementSibling : undefined;
+        const match = whole || has(item) || (hint && has(hint)) || has(item.closest('.settings-group')?.querySelector('.settings-group-title'));
+        for (const element of [item, hint]) element?.classList.toggle('settings-miss', !match);
+        if (match) shown = true;
+      }
+      for (const group of Array.from(section.querySelectorAll('.settings-group'))) group.classList.toggle('settings-miss', !group.querySelector('label:not(.settings-miss), .settings-json-field:not(.settings-miss)'));
+      section.classList.toggle('settings-miss', !shown);
+      any ||= shown;
+    }
+    if (any !== matches) setMatches(any);
+  });
 
   const updateProvider = (id: string, patch: Partial<ProviderConfig>) => {
     setSettings((prev) => ({
@@ -295,14 +327,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
   };
 
   return (
-    <div className="settings-panel">
+    <div className={`settings-panel${query.trim() ? ' settings-searching' : ''}`}>
       <div className="settings-title">
-        <span>{t('settings.title')}</span>
-        <button type="button" onClick={onClose} className="icon-btn" title={t('settings.close')} aria-label={t('settings.close')}>
+        <span>{t('settings.heading')}</span>
+        <input type="search" className="settings-field settings-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('settings.find')} aria-label={t('settings.find')} />
+        <button type="button" onClick={close} className="icon-btn" title={t('settings.close')} aria-label={t('settings.close')}>
           <IconX size={14} />
         </button>
       </div>
 
+      <div className="settings-body">
       <nav className="settings-category-nav" aria-label={t('settings.categories')}>
         {[['interface', t('settings.interface')], ['providers', t('settings.providers')], ['permissions', t('settings.permissions')], ['mcp', t('settings.mcp')], ['runtime', t('settings.runtime')], ['store', t('settings.store')], ['memory', t('settings.memory')], ['about', t('settings.about')]].map(([category, label]) => (
           <button
@@ -310,22 +344,30 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
             key={category}
             className={`settings-category-tab${activeCategory === category ? ' settings-category-tab-active' : ''}`}
             aria-pressed={activeCategory === category}
-            onClick={() => setActiveCategory(category)}
+            onClick={() => { setQuery(''); setActiveCategory(category); content.current?.scrollTo(0, 0); }}
           >
             {label}
           </button>
         ))}
       </nav>
+      <div className="settings-content" ref={content}>
+      {!matches && <p className="settings-empty">{t('settings.noMatch')}</p>}
 
       <section className="settings-category settings-category-interface" data-active={activeCategory === 'interface'}>
         <div className="settings-category-heading">
           <span className="settings-category-index">01</span>
-          <div><strong>Interface</strong><small>{t('settings.interfaceHint')}</small></div>
+          <div><strong>{t('settings.interface')}</strong><small>{t('settings.interfaceHint')}</small></div>
         </div>
         <label className="settings-label">
           {t('settings.language')}
           <select className="settings-field" value={lang} onChange={(event) => setLang(event.target.value as typeof lang)}>
             {LANGUAGE_OPTIONS.map((option) => <option key={option.code} value={option.code}>{option.label}</option>)}
+          </select>
+        </label>
+        <label className="settings-label">
+          {t('theme.label')}
+          <select className="settings-field" value={theme} onChange={(event) => setTheme(event.target.value as ThemeMode)}>
+            {(['system', 'light', 'dark'] as const).map((mode) => <option key={mode} value={mode}>{t(`theme.${mode}`)}</option>)}
           </select>
         </label>
       </section>
@@ -409,7 +451,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
       <section className="settings-category settings-category-providers" data-active={activeCategory === 'providers'}>
         <div className="settings-category-heading">
           <span className="settings-category-index">02</span>
-          <div><strong>Providers</strong><small>{t('settings.providersHint')}</small></div>
+          <div><strong>{t('settings.providers')}</strong><small>{t('settings.providersHint')}</small></div>
         </div>
         <div className="provider-list">
         {settings.providers.map((provider, index) => (
@@ -641,38 +683,37 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
         {(settings.mcpServers || []).map((server) => (
           <div key={server.id} className="provider-row">
             <div className="provider-actions">
-              <input
+              <label>{t('settings.mcpName')}<input
                 type="text"
                 className="settings-field"
-                placeholder="Name"
+                placeholder="github"
                 value={server.name}
                 onChange={(e) => updateMcpServer(server.id, { name: e.target.value })}
-              />
-              <input
+              /></label>
+              <label>{t('settings.mcpTarget')}<input
                 type="text"
                 className="settings-field"
-                placeholder={t('settings.mcpTarget')}
                 value={server.url ?? server.command}
                 onChange={(e) => updateMcpServer(server.id, /^\s*https?:\/\//i.test(e.target.value) ? { url: e.target.value, command: '' } : { command: e.target.value, url: undefined })}
-              />
-              {server.url !== undefined ? <DraftField
+              /></label>
+              {server.url !== undefined ? <label>{t('settings.mcpHeaders')}<DraftField
                 multiline
-                placeholder={t('settings.mcpHeaders')}
+                placeholder="Authorization: Bearer …"
                 value={Object.entries(server.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n')}
                 onText={(text) => updateMcpServer(server.id, { headers: parsePairs(text.split('\n'), ':') })}
-              /> : <>
-                <DraftField
-                  placeholder="Args (comma-separated)"
+              /></label> : <>
+                <label>{t('settings.mcpArgs')}<DraftField
+                  placeholder="-y, @modelcontextprotocol/server-github"
                   value={(server.args || []).join(', ')}
                   onText={(text) => updateMcpServer(server.id, { args: text.split(',').map((a) => a.trim()).filter(Boolean) })}
-                />
-                <DraftField
-                  placeholder="Env (KEY=VALUE, comma-separated)"
+                /></label>
+                <label>{t('settings.mcpEnv')}<DraftField
+                  placeholder="KEY=VALUE"
                   value={Object.entries(server.env || {}).map(([k, v]) => `${k}=${v}`).join(', ')}
                   onText={(text) => updateMcpServer(server.id, { env: parsePairs(text.split(','), '=') })}
-                />
+                /></label>
               </>}
-              <select
+              <label>{t('settings.mcpExposure')}<select
                 className="settings-field"
                 title={t('settings.mcpExposureHint')}
                 value={server.exposure || 'auto'}
@@ -681,7 +722,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
                 <option value="auto">{t('settings.mcpExposureAuto')}</option>
                 <option value="direct">{t('settings.mcpExposureDirect')}</option>
                 <option value="deferred">{t('settings.mcpExposureDeferred')}</option>
-              </select>
+              </select></label>
               <label className="text-xs flex items-center space-x-2 cursor-pointer">
                 <input
                   type="checkbox"
@@ -794,18 +835,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
           {t('settings.toolTimeout')}
           <NumberField min={0} max={86400} value={settings.toolTimeoutSeconds ?? 600} onChange={(value) => setSettings((prev) => ({ ...prev, toolTimeoutSeconds: value }))} />
           <small className="setting-hint setting-hint-block">{t('settings.toolTimeoutHint')}</small>
-        </label>
-
-        <label className="text-xs flex items-center space-x-2 cursor-pointer">
-          <input
-            type="checkbox"
-            className="bg-[#171717]"
-            checked={settings.autoApplyEdits}
-            onChange={(e) =>
-              setSettings((prev) => ({ ...prev, autoApplyEdits: e.target.checked }))
-            }
-          />
-          {t('settings.autoApplyEdits')}
         </label>
 
         <label className="text-xs flex items-center space-x-2 cursor-pointer">
@@ -1009,15 +1038,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ initialCategory, i
         </div>
       </section>
 
+      </div>
+      </div>
+
       <ConfirmModal request={confirmRequest} cancelLabel={t('app.cancel')} onClose={() => setConfirmRequest(null)} />
 
-      {/* Save */}
-      <button
-        onClick={applySettings}
-        className="save-settings"
-      >
-        {t('settings.saveSettings')}
-      </button>
+      <div className="settings-foot">
+        {unsaved && <span role="status">● {t('settings.unsaved')}</span>}
+        <button type="button" className="settings-button" onClick={close}>{t('settings.close')}</button>
+        <button type="button" className="btn btn-primary" disabled={!unsaved} onClick={applySettings}>{t('settings.saveSettings')}</button>
+      </div>
     </div>
   );
 };

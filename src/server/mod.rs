@@ -63,6 +63,9 @@ pub struct ServerState {
     pub creds: GitCredentials,
     cookies: CookieNames,
     login_limiter: Arc<RateLimiter>,
+    /// Places for sign-ins waiting for their password check, and the one check that runs at a time (128 MiB each).
+    login_places: Arc<tokio::sync::Semaphore>,
+    login_check: Arc<tokio::sync::Semaphore>,
     otp_limiter: Arc<RateLimiter>,
     /// The agent's browser in the page's Browser tab, made when the first page asks for it.
     browser: Arc<std::sync::OnceLock<Arc<browser_stream::BrowserStream>>>,
@@ -93,6 +96,8 @@ impl ServerState {
             creds: GitCredentials::new(&agent_home),
             cookies,
             login_limiter: Arc::new(RateLimiter::new(LOGIN_LIMITS)),
+            login_places: Arc::new(tokio::sync::Semaphore::new(MAX_WAITING_SIGN_INS)),
+            login_check: Arc::new(tokio::sync::Semaphore::new(1)),
             otp_limiter: Arc::new(RateLimiter::new(ONE_TIME_PASSWORD_LIMITS)),
             browser: Arc::default(),
         }
@@ -224,6 +229,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/projects/{name}/trust", post(project_trust))
         .route("/api/projects/{name}/visibility", post(project_visibility))
         .route("/api/projects/{name}/tree", get(file_tree))
+        .route("/api/projects/{name}/find", get(find_files))
         .route("/api/projects/{name}/file", get(read_file).post(write_file).layer(DefaultBodyLimit::max(EDIT_BODY_LIMIT + 1024)))
         .route("/api/projects/{name}/fs", post(file_operation))
         .route("/api/projects/{name}/raw", get(raw_file))
@@ -432,6 +438,8 @@ async fn setup(State(state): State<ServerState>, Extension(addr): Extension<Clie
     Ok(json_with_cookies(json!({ "ok": true, "username": name }), cookies))
 }
 
+const MAX_WAITING_SIGN_INS: usize = 10;
+
 async fn login(State(state): State<ServerState>, Extension(addr): Extension<ClientAddr>, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     if !state.auth().has_account() {
         return Err(ApiError::new(409, "Create the account first, with the one-time password from the server log."));
@@ -441,21 +449,38 @@ async fn login(State(state): State<ServerState>, Extension(addr): Extension<Clie
     throttled(&state.login_limiter, &addr.0, Some(&username))?;
     let password = text(&body, "password");
 
+    let Ok(place) = state.login_places.clone().try_acquire_owned() else {
+        let mut error = ApiError::new(429, "Too many sign-ins at once. Try again in a few seconds.");
+        error.retry_after = Some(5);
+        return Err(error);
+    };
+    let turn = state.login_check.clone().acquire_owned().await.map_err(|_| ApiError::new(500, "Something went wrong on the server."))?;
+    // Looked at again right before the check: attempts sent together count each other's failures.
+    throttled(&state.login_limiter, &addr.0, Some(&username))?;
+
     // The slow scrypt runs outside the lock, on a blocking thread.
     let (stored, params) = state.auth().credential_plan(&username, password.chars().count());
     let checked = password.clone();
-    let ok = tokio::task::spawn_blocking(move || match stored {
-        Some(hash) => auth::verify_password(&checked, &hash),
-        None => {
-            // Spends the time of a real check, so response times do not reveal which names exist.
-            let _ = auth::hash_password(&checked.chars().take(256).collect::<String>(), ScryptParams { log_n: params.log_n.min(DEFAULT_SCRYPT.log_n), ..params });
-            false
+    let (limiter, address, account) = (state.login_limiter.clone(), addr.0.clone(), username.clone());
+    let ok = tokio::task::spawn_blocking(move || {
+        // Held until the check ends, even when the client has gone: its memory is still in use.
+        let _held = (place, turn);
+        let ok = match stored {
+            Some(hash) => auth::verify_password(&checked, &hash),
+            None => {
+                // Spends the time of a real check, so response times do not reveal which names exist.
+                let _ = auth::hash_password(&checked.chars().take(256).collect::<String>(), ScryptParams { log_n: params.log_n.min(DEFAULT_SCRYPT.log_n), ..params });
+                false
+            }
+        };
+        if !ok {
+            limiter.fail(&address, Some(&account), now_ms());
         }
+        ok
     })
     .await
     .unwrap_or(false);
     if !ok {
-        state.login_limiter.fail(&addr.0, Some(&username), now_ms());
         eprintln!("server: failed sign-in for \"{username}\" from {}", addr.0);
         return Err(ApiError::new(401, "Wrong user name or password."));
     }
@@ -538,6 +563,20 @@ async fn list_projects(State(state): State<ServerState>) -> Response {
 struct TreeQuery {
     #[serde(default)]
     dir: String,
+}
+
+#[derive(serde::Deserialize)]
+struct FindQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn find_files(State(state): State<ServerState>, Path(name): Path<String>, Query(query): Query<FindQuery>) -> Result<Response, ApiError> {
+    let folder = project_folder(&state, &name)?;
+    let files = state.files.clone();
+    let q: String = query.q.chars().take(200).collect();
+    let (entries, truncated) = tokio::task::spawn_blocking(move || files.find(&folder, &q)).await.map_err(blocking_failed)?;
+    Ok(json_response(StatusCode::OK, json!({ "entries": entries, "truncated": truncated })))
 }
 
 async fn file_tree(State(state): State<ServerState>, Path(name): Path<String>, Query(query): Query<TreeQuery>) -> Result<Response, ApiError> {
@@ -671,7 +710,7 @@ async fn file_operation(State(state): State<ServerState>, Path(name): Path<Strin
     let folder = project_folder(&state, &name)?;
     let project = percent_decode_path(&name).unwrap_or(name);
     let body = json_body(&headers, &body)?;
-    let (op, target, to) = (text(&body, "op"), text(&body, "path"), text(&body, "to"));
+    let (op, target, to, trash) = (text(&body, "op"), text(&body, "path"), text(&body, "to"), text(&body, "trash"));
     if op == "extract" {
         let state = state.clone();
         let extracted = tokio::task::spawn_blocking(move || extract_in_project(&state, &folder, &target)).await.map_err(blocking_failed)??;
@@ -679,16 +718,21 @@ async fn file_operation(State(state): State<ServerState>, Path(name): Path<Strin
     }
     let files = state.files.clone();
     let result = tokio::task::spawn_blocking(move || match op.as_str() {
-        "create-file" => files.create_file(&folder, &target),
-        "mkdir" => files.create_folder(&folder, &target),
-        "rename" => files.rename(&folder, &target, &to),
-        "delete" => files.remove(&folder, &project, &target),
+        "create-file" => files.create_file(&folder, &target).map(|_| None),
+        "mkdir" => files.create_folder(&folder, &target).map(|_| None),
+        "rename" => files.rename(&folder, &target, &to).map(|_| None),
+        "copy" => files.copy(&folder, &target, &to).map(|_| None),
+        "delete" => files.remove(&folder, &project, &target).map(Some),
+        "restore" => files.restore(&folder, &project, &target, &trash).map(|_| None),
         _ => Err(file_service::FileError::new(400, "Unknown operation.")),
     })
     .await
     .map_err(blocking_failed)?;
-    result?;
-    Ok(json_response(StatusCode::OK, json!({ "ok": true })))
+    let mut answer = json!({ "ok": true });
+    if let Some(trash) = result? {
+        answer["trash"] = json!(trash);
+    }
+    Ok(json_response(StatusCode::OK, answer))
 }
 
 #[derive(serde::Deserialize)]
@@ -1318,6 +1362,14 @@ pub async fn start(config: ServerConfig) -> Result<(), anyhow::Error> {
     if let Some(otp) = otp {
         println!("\nArzeno first start. One-time password to create the account: {otp}\n");
     }
+    let hub = state.hub.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(86_400)).await;
+            let hub = hub.clone();
+            let _ = tokio::task::spawn_blocking(move || hub.purge_trash()).await;
+        }
+    });
     let address = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&address).await?;
     println!("server: listening on http://{address} (projects in {})", config.projects_root.display());

@@ -3,10 +3,19 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
+#[derive(Debug, Clone)]
+pub struct Risk {
+    /// One of the worst commands: the user confirms twice.
+    pub critical: bool,
+    pub reason: String,
+}
+
 /// What the approval card shows and what "allow for this session" covers.
 #[derive(Debug, Clone, Default)]
 pub struct ApprovalMeta {
     pub read_only: bool,
+    /// A destructive command: asked every time, whatever auto-approve, allow rules and session grants say.
+    pub risk: Option<Risk>,
     pub description: String,
     pub preview: Option<Value>,
     pub scope: Option<(String, String)>,

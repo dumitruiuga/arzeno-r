@@ -130,6 +130,8 @@ export interface ApprovalRequest {
   parameters?: { command?: string; description?: string; cwd?: string };
   scopeKey?: string;
   scopeLabel?: string;
+  /** A destructive command: shown in red; a critical one is confirmed twice. */
+  risk?: { critical: boolean; reason: string };
 }
 
 export const ApprovalCard: React.FC<{
@@ -139,7 +141,8 @@ export const ApprovalCard: React.FC<{
   onDenyAll: () => void;
 }> = ({ request, onApprove, onDeny, onDenyAll }) => {
   const { t } = useI18n();
-  const { toolName } = request;
+  const { toolName, risk } = request;
+  const [confirming, setConfirming] = useState(false);
   const isEdit = ['edit_file', 'multi_replace_string_in_file', 'write_file'].includes(toolName);
   const isDelete = toolName === 'delete_file';
   const fileName = baseName(request.fileName);
@@ -170,19 +173,25 @@ export const ApprovalCard: React.FC<{
     : scopeKey.startsWith('run:') ? t('approval.scope.run', { command: scopeKey.slice(4) })
     : scopeKey.startsWith('fetch:') ? t('approval.scope.fetch', { host: scopeKey.slice(6) })
     : request.scopeLabel || toolName;
-  const handlers = [() => onApprove('once'), allowSession, () => onDeny()].filter(Boolean) as Array<() => void>;
+  // The second step puts "back" where "yes" was, so a double click or a repeated key cannot run the command.
+  const approve = () => risk?.critical ? setConfirming(true) : onApprove('once');
+  const handlers = (confirming
+    ? [() => setConfirming(false), () => onApprove('once'), () => onDeny()]
+    : [approve, allowSession, () => onDeny()]).filter(Boolean) as Array<() => void>;
   useChoiceKeys(handlers, () => onDeny());
 
-  return <div className={`prompt-card approval-card${isDelete ? ' prompt-card-danger' : ''}`} role="group" aria-label={t('approval.permission')}>
+  return <div className={`prompt-card approval-card${isDelete || risk ? ' prompt-card-danger' : ''}${risk ? ' prompt-card-risk' : ''}`} role="group" aria-label={t(risk ? 'approval.danger' : 'approval.permission')}>
     <div className="prompt-head">
       <span className="prompt-icon">{icon}</span>
       <div className="prompt-title">
-        <small>{t('approval.permission')}</small>
+        <small>{t(risk ? 'approval.danger' : 'approval.permission')}</small>
         <strong title={request.fileName}>{title}</strong>
         {subtitle && <span className="prompt-subtitle">{subtitle}</span>}
       </div>
       {counts && <span className="diff-stat"><b>+{counts.added}</b><i>−{counts.removed}</i></span>}
     </div>
+
+    {risk && <div className="prompt-risk" role="alert"><IconShield size={14} /><span>{risk.reason}{confirming && <b>{t('approval.confirmAgain')}</b>}</span></div>}
 
     {request.hasPreview ? (
       <div className="diff-view diff-compact prompt-diff">
@@ -197,11 +206,15 @@ export const ApprovalCard: React.FC<{
       <pre className="prompt-pre">{request.description}</pre>
     ) : null}
 
-    <div className="choices" role="radiogroup">
-      <Choice index={1} primary onClick={() => onApprove('once')}>{t('approval.yes')}</Choice>
+    {confirming ? <div className="choices" role="radiogroup" key="confirm">
+      <Choice index={1} onClick={() => setConfirming(false)}>{t('approval.back')}</Choice>
+      <Choice index={2} primary onClick={() => onApprove('once')}>{t('approval.runAnyway')}</Choice>
+      <Choice index={3} onClick={() => onDeny()}>{t('approval.no')}</Choice>
+    </div> : <div className="choices" role="radiogroup" key="ask">
+      <Choice index={1} primary={!risk} onClick={approve}>{t(risk?.critical ? 'approval.yesContinue' : 'approval.yes')}</Choice>
       {allowSession && <Choice index={2} onClick={allowSession}>{t('approval.yesSession', { scope: scopeText })}</Choice>}
       <Choice index={allowSession ? 3 : 2} onClick={() => onDeny()}>{t('approval.no')}</Choice>
-    </div>
+    </div>}
     <FeedbackField placeholder={t('approval.feedbackPlaceholder')} sendLabel={t('approval.send')} onSubmit={(text) => onDeny(text)} />
     <div className="prompt-foot">
       <span className="prompt-hint">{t('approval.keysHint', { max: handlers.length })}</span>

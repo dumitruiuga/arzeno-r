@@ -10,6 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
+const FIND_RESULTS: usize = 200;
+const FIND_SCANNED: usize = 50_000;
+
 pub const IGNORED_DIRECTORIES: &[&str] = &[
     "node_modules", ".git", "dist", "out", "build", ".next", ".nuxt", "target", "__pycache__", ".venv", "venv", ".gradle", ".idea", "bin", "obj", ".arzeno-trash",
 ];
@@ -273,6 +276,10 @@ impl FileService {
                 error.detail = Some(serde_json::json!({ "etag": current_etag, "content": disk }));
                 return Err(error);
             }
+            // The editor shows such a file with replacement characters; saving those would destroy the original letters.
+            if current.is_some_and(|d| std::str::from_utf8(&d).is_err()) {
+                return Err(FileError::new(400, "This file is not UTF-8 text (it may use an older encoding such as Windows-1250). Saving it here would damage it, so it was not saved."));
+            }
         } else if etag.is_some() {
             let mut error = FileError::new(409, "The file was deleted on disk since you opened it.");
             error.detail = Some(serde_json::json!({ "etag": null }));
@@ -345,7 +352,8 @@ impl FileService {
     }
 
     /// Moves a file or folder to the trash (kept with the deleted projects), never deletes it outright.
-    pub fn remove(&self, project_root: &Path, project_name: &str, relative: &str) -> Result<(), FileError> {
+    /// Returns the trash entry, which `restore` takes.
+    pub fn remove(&self, project_root: &Path, project_name: &str, relative: &str) -> Result<String, FileError> {
         let target = self.resolve(project_root, relative)?;
         if target == project_root {
             return Err(FileError::new(400, "Delete the project from the project list instead."));
@@ -353,11 +361,119 @@ impl FileService {
         if !target.exists() && std::fs::symlink_metadata(&target).is_err() {
             return Err(FileError::new(404, "Not found."));
         }
-        let trash = self.trash_root.clone().unwrap_or_else(|| project_root.parent().unwrap_or(project_root).join(".arzeno-trash"));
-        let stamp = crate::server::auth::now_ms();
-        let destination = trash.join(format!("{project_name}-files-{stamp}")).join(self.relative(project_root, &target));
+        let entry = format!("{project_name}-files-{}", crate::server::auth::now_ms());
+        let destination = self.trash(project_root).join(&entry).join(self.relative(project_root, &target));
         std::fs::create_dir_all(destination.parent().unwrap()).map_err(|e| io_error(&e, "Not found."))?;
-        std::fs::rename(&target, &destination).map_err(|e| io_error(&e, "Not found."))
+        std::fs::rename(&target, &destination).map_err(|e| io_error(&e, "Not found."))?;
+        Ok(entry)
+    }
+
+    fn trash(&self, project_root: &Path) -> PathBuf {
+        self.trash_root.clone().unwrap_or_else(|| project_root.parent().unwrap_or(project_root).join(".arzeno-trash"))
+    }
+
+    /// Brings back what `remove` moved to the trash entry `trash`; never over something that took its place.
+    pub fn restore(&self, project_root: &Path, project_name: &str, relative: &str, trash: &str) -> Result<(), FileError> {
+        let stamp = trash.strip_prefix(&format!("{project_name}-files-")).unwrap_or("");
+        if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'T' | b'Z' | b'-')) {
+            return Err(FileError::new(400, "Not a trash entry of this project."));
+        }
+        let gone = || FileError::new(404, "It is no longer in the trash.");
+        let entry = self.trash(project_root).join(trash);
+        if !std::fs::symlink_metadata(&entry).is_ok_and(|m| m.is_dir()) {
+            return Err(gone());
+        }
+        let source = self.resolve(&entry, relative)?;
+        let target = self.resolve(project_root, relative)?;
+        if source == entry || std::fs::symlink_metadata(&source).is_err() {
+            return Err(gone());
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(FileError::new(409, "Something with that name already exists."));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io_error(&e, "Folder not found."))?;
+            crate::identity::claim_created(parent, project_root);
+        }
+        std::fs::rename(&source, &target).map_err(|e| io_error(&e, "Not found."))
+    }
+
+    /// Copies a file or folder inside the project. Links are left out, as in downloads.
+    pub fn copy(&self, project_root: &Path, from: &str, to: &str) -> Result<(), FileError> {
+        let source = self.resolve(project_root, from)?;
+        let target = self.resolve(project_root, to)?;
+        if source == project_root {
+            return Err(FileError::new(400, "The project folder itself cannot be copied here."));
+        }
+        if !source.exists() {
+            return Err(FileError::new(404, "Not found."));
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(FileError::new(409, "Something with that name already exists."));
+        }
+        if is_inside(&target, &source) {
+            return Err(FileError::new(400, "A folder cannot be copied into itself."));
+        }
+        if let Some(parent) = target.parent() {
+            self.ensure_folder(project_root, &self.relative(project_root, parent))?;
+        }
+        for item in walkdir::WalkDir::new(&source).follow_links(false).follow_root_links(true) {
+            let item = item.map_err(|_| FileError::new(400, "The operation failed."))?;
+            let inner = item.path().strip_prefix(&source).unwrap_or(item.path());
+            let place = if inner.as_os_str().is_empty() { target.clone() } else { target.join(inner) };
+            // Checked for every item: a link swapped in meanwhile must not lead out of the project.
+            self.resolve(project_root, &self.relative(project_root, item.path()))?;
+            self.resolve(project_root, &self.relative(project_root, &place))?;
+            if item.file_type().is_dir() {
+                std::fs::create_dir(&place).map_err(|e| io_error(&e, "Folder not found."))?;
+            } else if item.file_type().is_file() {
+                std::fs::copy(item.path(), &place).map_err(|e| io_error(&e, "Not found."))?;
+            } else {
+                continue;
+            }
+            crate::identity::claim_created(&place, project_root);
+        }
+        Ok(())
+    }
+
+    /// Files and folders whose path has every word of `query` (any case), without going into ignored folders or links.
+    /// The flag says that there may be more.
+    pub fn find(&self, project_root: &Path, query: &str) -> (Vec<TreeEntry>, bool) {
+        let query = query.to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let mut entries = Vec::new();
+        if words.is_empty() {
+            return (entries, false);
+        }
+        let mut queue = std::collections::VecDeque::from([project_root.to_path_buf()]);
+        let mut seen = 0;
+        while let Some(folder) = queue.pop_front() {
+            let Ok(found) = std::fs::read_dir(&folder) else { continue };
+            for entry in found.flatten() {
+                seen += 1;
+                if seen > FIND_SCANNED {
+                    return (entries, true);
+                }
+                let (name, absolute) = (entry.file_name().to_string_lossy().into_owned(), entry.path());
+                let kind = entry.file_type().ok();
+                let dir = kind.is_some_and(|k| k.is_dir());
+                let ignored = dir && IGNORED_DIRECTORIES.contains(&name.as_str());
+                if dir && !ignored {
+                    queue.push_back(absolute.clone());
+                }
+                let path = self.relative(project_root, &absolute);
+                let lower = path.to_lowercase();
+                if !words.iter().all(|w| lower.contains(w)) {
+                    continue;
+                }
+                if entries.len() >= FIND_RESULTS {
+                    return (entries, true);
+                }
+                let meta = std::fs::symlink_metadata(&absolute).ok();
+                entries.push(TreeEntry { size: meta.as_ref().map(|m| m.len()).unwrap_or(0), mtime: meta.as_ref().map(mtime_ms).unwrap_or(0.0), link: kind.is_some_and(|k| k.is_symlink()), name, path, dir, ignored });
+            }
+        }
+        (entries, false)
     }
 
     /// Creates a folder (and its parents) inside the project.
@@ -491,6 +607,36 @@ mod tests {
             assert_eq!(files.resolve(&root, bad).unwrap_err().status, 403, "{bad}");
         }
         assert_eq!(files.resolve(&root, "a\0b").unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn files_are_copied_found_and_brought_back_from_the_trash() {
+        let root = project("manage");
+        let files = FileService::default();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        for file in ["src/Main.ts", "src/deep/main.test.ts", "node_modules/pkg/main.js"] {
+            std::fs::write(root.join(file), file).unwrap();
+        }
+        files.copy(&root, "src", "copy/src").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("copy/src/deep/main.test.ts")).unwrap(), "src/deep/main.test.ts");
+        files.copy(&root, "src/Main.ts", "Main copy.ts").unwrap();
+        assert_eq!(files.copy(&root, "src/Main.ts", "Main copy.ts").unwrap_err().status, 409);
+        assert_eq!(files.copy(&root, "src", "src/inside").unwrap_err().status, 400);
+        assert_eq!(files.copy(&root, "src", "../out").unwrap_err().status, 403);
+
+        let found: Vec<String> = files.find(&root, "MAIN src").0.into_iter().map(|e| e.path).collect();
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert!(files.find(&root, " ").0.is_empty() && !files.find(&root, "node_modules").0.iter().any(|e| e.path.contains('/')));
+
+        let trash = files.remove(&root, "manage", "src/deep").unwrap();
+        assert!(!root.join("src/deep").exists());
+        assert_eq!(files.restore(&root, "other", "src/deep", &trash).unwrap_err().status, 400);
+        assert_eq!(files.restore(&root, "manage", "src/deep", "manage-files-../..").unwrap_err().status, 400);
+        assert_eq!(files.restore(&root, "manage", "../x", &trash).unwrap_err().status, 403);
+        files.restore(&root, "manage", "src/deep", &trash).unwrap();
+        assert!(root.join("src/deep/main.test.ts").exists());
+        assert_eq!(files.restore(&root, "manage", "src/deep", &trash).unwrap_err().status, 404);
     }
 
     #[test]

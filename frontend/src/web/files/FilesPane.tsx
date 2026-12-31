@@ -1,12 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { EditorState as SharedEditorState } from '../../server/protocol';
-import { api, ApiError } from '../api';
 import { useTexts } from '../texts';
 import type { CursorInfo, EditorHandle, MergeHandle } from './codemirror';
-import { conflictOf, fileApi, FileData, formatSize, TreeEntry } from './fileApi';
+import { conflictOf, fileApi, FileData, formatSize } from './fileApi';
+import { FileTree, FileTreeHandle } from './FileTree';
 import { canFormat, formatCode } from './format';
 import { GitPanel } from './GitPanel';
 import { useFileIcons } from './icons';
+import { IconX } from '../../webview/Icons';
 
 /**
  * The built-in editor: the project's files on the left (live: the agent's changes appear as they happen), tabs and
@@ -41,25 +42,29 @@ interface Tab {
 }
 
 const LARGE_FILE = 2 * 1024 * 1024;
-const ARCHIVE_NAME = /\.(zip|tgz|tar\.gz|tar)$/i;
+const TREE_WIDTH_KEY = 'arzeno.files.treeWidth';
+/** Below this width the tree lies over the editor instead of beside it. */
+const NARROW_PANE = 560;
 const baseName = (target: string) => target.split('/').pop() || target;
-const parentOf = (target: string) => (target.includes('/') ? target.slice(0, target.lastIndexOf('/')) : '');
 
 let editorModule: Promise<typeof import('./codemirror')> | undefined;
 const loadEditor = () => (editorModule ||= import(/* webpackChunkName: "editor" */ './codemirror'));
 
-export function FilesPane({ project, bus, narrow, onEditorState }: { project: string; bus: EventTarget; narrow: boolean; onEditorState: (state: SharedEditorState) => void }) {
+export function FilesPane({ project, bus, onEditorState, onAddToChat }: { project: string; bus: EventTarget; onEditorState: (state: SharedEditorState) => void; onAddToChat: (path: string, kind: 'file' | 'folder') => void }) {
   const text = useTexts();
   const icon = useFileIcons();
-  const [dirs, setDirs] = useState<Record<string, TreeEntry[]>>({});
-  const [expanded, setExpanded] = useState<Set<string>>(new Set(['']));
-  const [selected, setSelected] = useState<string | undefined>();
+  const pane = useRef<HTMLDivElement>(null);
+  const tree = useRef<FileTreeHandle>(null);
+  const [paneWidth, setPaneWidth] = useState(0);
+  const narrow = paneWidth > 0 && paneWidth < NARROW_PANE;
+  const narrowRef = useRef(narrow);
+  narrowRef.current = narrow;
+  const [treeWidth, setTreeWidth] = useState(() => { try { return Number(localStorage.getItem(TREE_WIDTH_KEY)) || 260; } catch { return 260; } });
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [active, setActive] = useState<string | undefined>();
   const [treeOpen, setTreeOpen] = useState(true);
   /** The side bar shows the file tree or the Git panel. */
   const [side, setSide] = useState<'files' | 'git'>('files');
-  const [prompt, setPrompt] = useState<{ title: string; initial: string; submit: (value: string) => Promise<void> } | undefined>();
   const [conflict, setConflict] = useState<string | undefined>();
   const [error, setError] = useState('');
   const editorHost = useRef<HTMLDivElement>(null);
@@ -72,7 +77,16 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
   activeRef.current = active;
   const cursor = useRef<CursorInfo | undefined>();
   const stateTimer = useRef<number | undefined>();
-  const uploadInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const watch = new ResizeObserver(([entry]) => setPaneWidth(entry.contentRect.width));
+    watch.observe(pane.current!);
+    return () => watch.disconnect();
+  }, []);
+
+  // The pane became narrow (the split line was dragged, a phone was turned): the tree would now cover the open file.
+  useEffect(() => { setTreeOpen(!narrow || !activeRef.current); }, [narrow]);
 
   const updateTab = useCallback((target: string, change: Partial<Tab>) => {
     setTabs((current) => current.map((tab) => (tab.path === target ? { ...tab, ...change } : tab)));
@@ -92,48 +106,6 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
       });
     }, 400);
   }, [onEditorState]);
-
-  // ===== Tree =====
-
-  const loadDir = useCallback(async (dir: string) => {
-    try {
-      const entries = await fileApi.tree(project, dir);
-      setDirs((current) => ({ ...current, [dir]: entries }));
-    } catch (failure: any) {
-      if (failure instanceof ApiError && failure.status === 404) {
-        setDirs((current) => {
-          const next = { ...current };
-          delete next[dir];
-          return next;
-        });
-      } else {
-        setError(failure?.message || String(failure));
-      }
-    }
-  }, [project]);
-
-  useEffect(() => { void loadDir(''); }, [loadDir]);
-
-  const toggleDir = (dir: string) => {
-    setExpanded((current) => {
-      const next = new Set(current);
-      if (next.has(dir)) next.delete(dir);
-      else {
-        next.add(dir);
-        if (!dirs[dir]) void loadDir(dir);
-      }
-      return next;
-    });
-  };
-
-  const revealPath = useCallback(async (target: string) => {
-    const parts = target.split('/');
-    const chain = parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join('/'));
-    setExpanded((current) => new Set([...current, '', ...chain]));
-    for (const dir of chain) await loadDir(dir);
-    setSelected(target);
-    setTreeOpen(true);
-  }, [loadDir]);
 
   // ===== Tabs =====
 
@@ -173,7 +145,7 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
 
   useEffect(() => {
     if (active) void showTab(active);
-    if (narrow && active) setTreeOpen(false);
+    if (narrowRef.current && active) setTreeOpen(false);
     reportState();
   }, [active, tabs.find((tab) => tab.path === active)?.kind]);
 
@@ -188,7 +160,7 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
 
   const openFile = useCallback(async (target: string, line?: number) => {
     if (line) pendingLine.current.set(target, line);
-    setSelected(target);
+    if (narrowRef.current) setTreeOpen(false);
     if (tabsRef.current.some((tab) => tab.path === target)) {
       setActive(target);
       if (line && activeRef.current === target && editor.current) editor.current.goToLine(line);
@@ -317,17 +289,11 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
   useEffect(() => {
     const onFs = (event: Event) => {
       const events = (event as CustomEvent<FilesBusEvents['fs-events']>).detail;
-      const parents = new Set<string>();
       const changed = new Map<string, boolean>();
       for (const item of events) {
-        parents.add(parentOf(item.path));
         if (item.kind === 'change' || item.kind === 'add') changed.set(item.path, false);
         if (item.kind === 'unlink') changed.set(item.path, true);
       }
-      setDirs((current) => {
-        for (const dir of parents) if (current[dir]) void loadDir(dir);
-        return current;
-      });
       for (const [target, deleted] of changed) {
         if (tabsRef.current.some((tab) => tab.path === target)) void refreshFromDisk(target, deleted);
       }
@@ -336,9 +302,13 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
     const onOpen = (event: Event) => {
       const { path: target, line } = (event as CustomEvent<FilesBusEvents['open-file']>).detail;
       void openFile(target, line);
-      void revealPath(target);
+      void tree.current?.reveal(target);
     };
-    const onReveal = (event: Event) => void revealPath((event as CustomEvent<FilesBusEvents['reveal']>).detail.path);
+    const onReveal = (event: Event) => {
+      setSide('files');
+      setTreeOpen(true);
+      void tree.current?.reveal((event as CustomEvent<FilesBusEvents['reveal']>).detail.path);
+    };
     bus.addEventListener('fs-events', onFs);
     bus.addEventListener('files-changed', onRewritten);
     bus.addEventListener('open-file', onOpen);
@@ -349,147 +319,78 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
       bus.removeEventListener('open-file', onOpen);
       bus.removeEventListener('reveal', onReveal);
     };
-  }, [bus, loadDir, openFile, refreshFromDisk, revealPath]);
+  }, [bus, openFile, refreshFromDisk]);
 
   useEffect(() => () => editor.current?.destroy(), []);
 
-  // ===== File operations =====
+  // ===== The file tree's side of things =====
 
-  const targetDir = () => {
-    if (!selected) return '';
-    const entry = Object.values(dirs).flat().find((item) => item.path === selected);
-    return entry?.dir ? selected : parentOf(selected);
-  };
-
-  const run = async (work: () => Promise<unknown>) => {
-    setError('');
-    try {
-      await work();
-    } catch (failure: any) {
-      setError(failure?.message || String(failure));
+  /** Renames or moves, then lets the open tabs follow to the new path. */
+  const moveEntry = useCallback(async (from: string, to: string) => {
+    const affected = tabsRef.current.filter((tab) => tab.path === from || tab.path.startsWith(`${from}/`));
+    if (affected.some((tab) => tab.dirty)) throw new Error(text('saveBeforeMove', { name: baseName(from) }));
+    await fileApi.operation(project, { op: 'rename', path: from, to });
+    if (!affected.length) return;
+    const place = (target: string) => to + target.slice(from.length);
+    const current = activeRef.current;
+    for (const tab of affected) {
+      editor.current?.close(tab.path);
+      pendingContent.current.delete(tab.path);
     }
-  };
-
-  const newEntry = (kind: 'create-file' | 'mkdir', dir = targetDir()) => setPrompt({
-    title: text(kind === 'mkdir' ? 'newFolder' : 'newFile'),
-    initial: '',
-    submit: async (name) => {
-      const target = dir ? `${dir}/${name}` : name;
-      await fileApi.operation(project, { op: kind, path: target });
-      setExpanded((current) => new Set([...current, dir]));
-      await loadDir(dir);
-      if (kind === 'create-file') void openFile(target);
-    }
-  });
-
-  const renameEntry = (entry: TreeEntry) => setPrompt({
-    title: text('rename'),
-    initial: entry.name,
-    submit: async (name) => {
-      const parent = parentOf(entry.path);
-      const target = parent ? `${parent}/${name}` : name;
-      if (tabsRef.current.some((tab) => (tab.path === entry.path || tab.path.startsWith(`${entry.path}/`)) && tab.dirty)) throw new Error(text('closeUnsaved', { name: entry.name }));
-      await fileApi.operation(project, { op: 'rename', path: entry.path, to: target });
-      for (const tab of tabsRef.current.filter((item) => item.path === entry.path || item.path.startsWith(`${entry.path}/`))) {
-        editor.current?.close(tab.path);
+    setTabs((all) => all.map((tab) => (affected.includes(tab) ? { ...tab, path: place(tab.path), kind: 'loading', disk: undefined } : tab)));
+    if (current && affected.some((tab) => tab.path === current)) setActive(place(current));
+    for (const tab of affected) {
+      try {
+        applyFile(place(tab.path), await fileApi.read(project, place(tab.path)));
+      } catch (failure: any) {
+        updateTab(place(tab.path), { kind: 'error', error: failure?.message || String(failure) });
       }
-      setTabs((current) => current.filter((tab) => tab.path !== entry.path && !tab.path.startsWith(`${entry.path}/`)));
-      await loadDir(parent);
-      if (!entry.dir) void openFile(target);
     }
-  });
+  }, [project, applyFile, updateTab]);
 
-  const extractEntry = (entry: TreeEntry) => void run(async () => {
-    const result = await api<{ folder: string }>('POST', `/api/projects/${encodeURIComponent(project)}/fs`, { op: 'extract', path: entry.path });
-    const parent = parentOf(entry.path);
-    setExpanded((current) => new Set([...current, parent, result.folder]));
-    await loadDir(parent);
-    await loadDir(result.folder);
-    setSelected(result.folder);
-  });
+  const dirtyPaths = useMemo(() => new Set(tabs.filter((tab) => tab.dirty).map((tab) => tab.path)), [tabs]);
 
-  const deleteEntry = (entry: TreeEntry) => {
-    if (!window.confirm(text('moveToTrash', { name: entry.name }))) return;
-    void run(async () => {
-      await fileApi.operation(project, { op: 'delete', path: entry.path });
-      await loadDir(parentOf(entry.path));
-    });
-  };
-
-  const uploadFiles = async (files: FileList | File[], dir = targetDir()) => {
-    for (const file of Array.from(files)) {
-      await run(async () => {
-        try {
-          await fileApi.upload(project, dir, file);
-        } catch (failure) {
-          if (failure instanceof ApiError && failure.status === 409 && window.confirm(text('replaceExisting', { name: file.name }))) await fileApi.upload(project, dir, file, true);
-          else throw failure;
-        }
-      });
-    }
-    setExpanded((current) => new Set([...current, dir]));
-    await loadDir(dir);
+  /** Drag the line between tree and editor. */
+  const startResize = (event: React.PointerEvent) => {
+    event.preventDefault();
+    (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+    const left = pane.current!.getBoundingClientRect().left;
+    let width = treeWidth;
+    const move = (moveEvent: PointerEvent) => {
+      width = Math.round(Math.min(Math.max(180, moveEvent.clientX - left), Math.max(180, pane.current!.clientWidth - 240)));
+      setTreeWidth(width);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      try { localStorage.setItem(TREE_WIDTH_KEY, String(width)); } catch { /* private mode */ }
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
   };
 
   // ===== Rendering =====
 
-  const renderDir = (dir: string, depth: number): React.ReactNode => {
-    const entries = dirs[dir];
-    if (!entries) return <div className="fx-row fx-muted" style={{ paddingLeft: 12 + depth * 14 }}>{text('loading')}</div>;
-    if (entries.length === 0 && dir === '') return <div className="fx-row fx-muted">{text('emptyProject')}</div>;
-    return entries.map((entry) => {
-      const open = expanded.has(entry.path);
-      const tab = tabs.find((item) => item.path === entry.path);
-      return <React.Fragment key={entry.path}>
-        <div
-          className={`fx-row${selected === entry.path ? ' fx-selected' : ''}${entry.ignored ? ' fx-ignored' : ''}`}
-          style={{ paddingLeft: 8 + depth * 14 }}
-          title={entry.path}
-          onClick={() => { setSelected(entry.path); if (entry.dir) toggleDir(entry.path); else void openFile(entry.path); }}
-          onDragOver={(event) => { if (entry.dir) event.preventDefault(); }}
-          onDrop={(event) => { if (!entry.dir || !event.dataTransfer.files.length) return; event.preventDefault(); void uploadFiles(event.dataTransfer.files, entry.path); }}
-        >
-          <span className="fx-twisty">{entry.dir ? (open ? '▾' : '▸') : ''}</span>
-          {icon && <img className="fx-icon" src={icon(entry.name, entry.dir ? (open ? 'folder-open' : 'folder') : 'file')} alt="" draggable={false} />}
-          <span className="fx-name">{entry.name}{entry.link ? ' ↗' : ''}</span>
-          {tab?.dirty && <span className="fx-dot" title={text('modified')} />}
-          <span className="fx-actions" onClick={(event) => event.stopPropagation()}>
-            {entry.dir && <button title={text('newFile')} onClick={() => newEntry('create-file', entry.path)}>＋</button>}
-            {!entry.dir && <a title={text('download')} href={fileApi.rawUrl(project, entry.path, true)} download>⤓</a>}
-            {entry.dir && <a title={text('downloadZip')} href={`/api/projects/${encodeURIComponent(project)}/archive?path=${encodeURIComponent(entry.path)}`} download>⤓</a>}
-            {!entry.dir && ARCHIVE_NAME.test(entry.name) && <button title={text('extract')} onClick={() => extractEntry(entry)}>📦</button>}
-            <button title={text('rename')} onClick={() => renameEntry(entry)}>✎</button>
-            <button title={text('delete')} onClick={() => deleteEntry(entry)}>🗑</button>
-          </span>
-        </div>
-        {entry.dir && open && renderDir(entry.path, depth + 1)}
-      </React.Fragment>;
-    });
-  };
-
   const current = tabs.find((tab) => tab.path === active);
 
-  return <div className={`fx-pane${narrow ? ' fx-narrow' : ''}${treeOpen ? ' fx-tree-open' : ''}`}>
-    <aside className="fx-tree" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { if (!event.dataTransfer.files.length) return; event.preventDefault(); void uploadFiles(event.dataTransfer.files, ''); }}>
+  return <div ref={pane} className={`fx-pane${narrow ? ' fx-narrow' : ''}${treeOpen ? ' fx-tree-open' : ''}`} style={narrow ? undefined : { gridTemplateColumns: `${treeWidth}px 9px minmax(0, 1fr)` }}>
+    {narrow && treeOpen && active && <div className="fx-tree-backdrop" onClick={() => setTreeOpen(false)} />}
+    <aside className="fx-tree">
       <div className="fx-toolbar">
         <div className="fx-side-tabs" role="tablist">
           <button role="tab" aria-selected={side === 'files'} className={side === 'files' ? 'fx-side-on' : ''} onClick={() => setSide('files')}>{text('explorer')}</button>
           <button role="tab" aria-selected={side === 'git'} className={side === 'git' ? 'fx-side-on' : ''} onClick={() => setSide('git')}>{text('git')}</button>
         </div>
         <span className="aw-grow" />
-        {side === 'files' && <>
-          <button className="btn btn-small btn-quiet" title={text('newFile')} onClick={() => newEntry('create-file')}>＋</button>
-          <button className="btn btn-small btn-quiet" title={text('newFolder')} onClick={() => newEntry('mkdir')}>📁</button>
-          <button className="btn btn-small btn-quiet" title={text('upload')} onClick={() => uploadInput.current?.click()}>⤒</button>
-          <a className="btn btn-small btn-quiet" title={text('downloadZipHint')} href={`/api/projects/${encodeURIComponent(project)}/archive`} download>⤓</a>
-          <button className="btn btn-small btn-quiet" title={text('refresh')} onClick={() => { for (const dir of Object.keys(dirs)) void loadDir(dir); }}>↻</button>
-        </>}
-        <input ref={uploadInput} type="file" multiple hidden onChange={(event) => { if (event.target.files?.length) void uploadFiles(event.target.files); event.target.value = ''; }} />
+        {narrow && active && <button className="fx-tool" aria-label={text('close')} onClick={() => setTreeOpen(false)}><IconX size={14} /></button>}
       </div>
-      {side === 'files'
-        ? <div className="fx-list">{renderDir('', 0)}</div>
-        : <GitPanel project={project} bus={bus} visible={side === 'git'} onOpenFile={(target) => void openFile(target)} />}
+      {/* Kept while Git is shown: what is open and selected in the tree stays. */}
+      <div className="fx-side" style={{ display: side === 'files' ? 'flex' : 'none' }}>
+        <FileTree ref={tree} project={project} bus={bus} active={active} dirty={dirtyPaths} onOpen={(target) => void openFile(target)} onMoved={moveEntry} onError={setError} onAddToChat={onAddToChat} />
+      </div>
+      {side === 'git' && <GitPanel project={project} bus={bus} visible onOpenFile={(target) => void openFile(target)} />}
     </aside>
+    {!narrow && <div className="fx-divider" role="separator" aria-orientation="vertical" onPointerDown={startResize} />}
     <section className="fx-editor">
       <div className="fx-tabs">
         {narrow && <button className="btn btn-small btn-quiet fx-tree-toggle" onClick={() => setTreeOpen(!treeOpen)}>☰ {text('showFiles')}</button>}
@@ -541,7 +442,6 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
         </div>}
       </div>
     </section>
-    {prompt && <NamePrompt {...prompt} onClose={() => setPrompt(undefined)} />}
     {conflict && tabs.some((tab) => tab.path === conflict) && <ConflictDialog
       path={conflict}
       mine={editor.current?.content(conflict) ?? ''}
@@ -559,37 +459,6 @@ export function FilesPane({ project, bus, narrow, onEditorState }: { project: st
       }}
       onClose={() => setConflict(undefined)}
     />}
-  </div>;
-}
-
-function NamePrompt({ title, initial, submit, onClose }: { title: string; initial: string; submit: (value: string) => Promise<void>; onClose: () => void }) {
-  const text = useTexts();
-  const [value, setValue] = useState(initial);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  return <div className="aw-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-    <form className="aw-card aw-dialog" onSubmit={async (event) => {
-      event.preventDefault();
-      const name = value.trim();
-      if (!name || /[\\/]/.test(name) || name === '.' || name === '..') return setError(text('name'));
-      setBusy(true);
-      try {
-        await submit(name);
-        onClose();
-      } catch (failure: any) {
-        setError(failure?.message || String(failure));
-      } finally {
-        setBusy(false);
-      }
-    }}>
-      <h2>{title}</h2>
-      <input autoFocus value={value} onChange={(event) => setValue(event.target.value)} spellCheck={false} onFocus={(event) => event.target.select()} />
-      {error && <p className="aw-error">{error}</p>}
-      <div className="aw-actions">
-        <button type="button" className="btn" onClick={onClose}>{text('cancel')}</button>
-        <button className="btn btn-primary" disabled={busy || !value.trim()}>{text('ok')}</button>
-      </div>
-    </form>
   </div>;
 }
 

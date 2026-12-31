@@ -291,6 +291,31 @@ async fn login_is_throttled_after_repeated_failures() {
 }
 
 #[tokio::test]
+async fn sign_ins_sent_together_are_limited_like_the_ones_sent_in_turn() {
+    let h = harness("throttle-burst");
+    let _ = sign_in(&h).await;
+    let wrong = || send(&h.router, post("/api/auth/login", json!({ "username": "admin", "password": "wrong wrong wrong" })));
+    let replies = futures::future::join_all((0..40).map(|_| wrong())).await;
+    let checked = replies.iter().filter(|r| r.status == StatusCode::UNAUTHORIZED).count();
+    assert!((1..=5).contains(&checked), "{checked} passwords were checked");
+    assert!(replies.iter().all(|r| matches!(r.status, StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS)));
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_utf8_is_not_saved_from_the_editor() {
+    let h = harness("editor-encoding");
+    let jar = sign_in(&h).await;
+    let file = h.root.join("projects/demo/old.txt");
+    let original = b"a long line of plain text, then bun\xe3\n";
+    std::fs::write(&file, original).unwrap();
+    let read = send(&h.router, get("/api/projects/demo/file?path=old.txt").cookie(&jar)).await.json();
+    let saved = send(&h.router, post("/api/projects/demo/file", json!({ "path": "old.txt", "content": read["content"], "etag": read["etag"] })).cookie(&jar)).await;
+    assert_eq!(saved.status, StatusCode::BAD_REQUEST);
+    assert!(saved.json()["error"].as_str().unwrap().contains("not UTF-8"));
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+}
+
+#[tokio::test]
 async fn bad_bodies_are_refused() {
     let h = harness("bodies");
     let request = Request::builder().method(Method::POST).uri("/api/auth/login").header(header::HOST, "localhost:8765").header(header::ORIGIN, "http://localhost:8765").header("x-arzeno", "1").header(header::CONTENT_TYPE, "text/plain").body(Body::from("x")).unwrap();

@@ -74,7 +74,7 @@ export type ExtensionMessage =
   | { type: 'goal'; goal?: string }
   | { type: 'agent-status'; status: AgentStatus }
   | { type: 'tool-log'; tool: string; content: string }
-  | { type: 'approval-request'; id: string; fileName: string; oldContent: string; newContent: string; toolName?: string; description?: string; hasPreview?: boolean; created?: boolean; parameters?: Record<string, unknown>; scopeKey?: string; scopeLabel?: string }
+  | { type: 'approval-request'; id: string; fileName: string; oldContent: string; newContent: string; toolName?: string; description?: string; hasPreview?: boolean; created?: boolean; parameters?: Record<string, unknown>; scopeKey?: string; scopeLabel?: string; risk?: { critical: boolean; reason: string } }
   | { type: 'question-request'; id: string; question: string; options: Array<{ label: string; description?: string }>; multiSelect: boolean }
   | { type: 'plan-request'; id: string; plan: string }
   | { type: 'prompts-cancelled' }

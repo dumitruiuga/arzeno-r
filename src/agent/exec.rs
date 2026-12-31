@@ -15,7 +15,7 @@ use walkdir::WalkDir;
 use super::dir_instructions::DirectoryInstructions;
 use super::fuzzy_edit::{closest_lines, find_fuzzy_match};
 use super::sandbox::{self, Confinement, SandboxMode};
-use super::shell::{assess_command, cap_output, run_shell, BackgroundShells, Decision};
+use super::shell::{assess_command, cap_output, run_shell, BackgroundShells};
 use crate::provider::ToolCall;
 use crate::settings::{default_shell_timeout_ms, max_shell_timeout_ms};
 use crate::server::file_service::FileService;
@@ -88,6 +88,8 @@ pub struct Executor {
     todos: Mutex<Vec<Value>>,
     settings: Mutex<Value>,
     goal: Mutex<Option<Goal>>,
+    /// Critical commands the user said yes to, each good for one run: nothing else may start one.
+    critical_approvals: Mutex<std::collections::HashSet<String>>,
 }
 
 /// A larger objective the agent keeps working on until it is complete, blocked or paused.
@@ -317,7 +319,7 @@ impl Executor {
     }
 
     pub fn new(root: PathBuf, options: ExecOptions) -> Self {
-        Self { directory_instructions: Default::default(), root, files: FileService::default(), options, read_state: Mutex::new(HashMap::new()), todos: Mutex::new(Vec::new()), settings: Mutex::new(Value::Null), goal: Mutex::new(None) }
+        Self { directory_instructions: Default::default(), root, files: FileService::default(), options, read_state: Mutex::new(HashMap::new()), todos: Mutex::new(Vec::new()), settings: Mutex::new(Value::Null), goal: Mutex::new(None), critical_approvals: Default::default() }
     }
 
     /// The settings the tools read (the web search engine, the shell's timeouts, sandbox and environment).
@@ -472,6 +474,13 @@ impl Executor {
         ToolResult::ok(output.trim_end()).at(file_path)
     }
 
+    /// A file's text for changing it. Refused when it is not UTF-8: its bytes would be lost when written back.
+    fn read_for_change(&self, absolute: &Path) -> Result<String, String> {
+        let relative = self.relative(absolute);
+        let bytes = std::fs::read(absolute).map_err(|e| format!("Could not read {relative}: {e}. Nothing was changed."))?;
+        String::from_utf8(bytes).map_err(|_| format!("{relative} is not UTF-8 text (it is binary, or in another encoding such as Windows-1250). Changing it with this tool would damage it, so nothing was changed. Use a command that keeps its encoding, or convert the file to UTF-8 first if the user agrees."))
+    }
+
     pub fn write_file(&self, file_path: &str, content: Option<&Value>, append: bool) -> ToolResult {
         let Some(Value::String(content)) = content else { return ToolResult::fail("content must be a string.") };
         let absolute = match self.resolve(file_path) {
@@ -490,7 +499,10 @@ impl Executor {
             if let Some(stale) = self.check_fresh_read(&absolute) {
                 return ToolResult::fail(stale).at(file_path);
             }
-            old = std::fs::read_to_string(&absolute).unwrap_or_default();
+            old = match self.read_for_change(&absolute) {
+                Ok(text) => text,
+                Err(e) => return ToolResult::fail(e).at(file_path),
+            };
         }
         let relative = self.relative(&absolute);
         if append && !old.is_empty() && old.ends_with(content.as_str()) && !content.is_empty() {
@@ -546,7 +558,10 @@ impl Executor {
         if let Some(stale) = self.check_fresh_read(&absolute) {
             return ToolResult::fail(stale).at(file_path);
         }
-        let original = std::fs::read_to_string(&absolute).unwrap_or_default();
+        let original = match self.read_for_change(&absolute) {
+            Ok(text) => text,
+            Err(e) => return ToolResult::fail(e).at(file_path),
+        };
         let (updated, first, notes) = match apply_edits(&original, edits) {
             Ok(done) => done,
             Err(e) => return ToolResult::fail(e).at(file_path),
@@ -574,13 +589,20 @@ impl Executor {
         if absolute.is_dir() {
             return ToolResult::fail(format!("{file_path} is a directory; delete_file only removes files."));
         }
-        let old = std::fs::read_to_string(&absolute).unwrap_or_default();
+        let old = match std::fs::read(&absolute) {
+            Ok(bytes) => String::from_utf8(bytes).ok(),
+            Err(e) => return ToolResult::fail(format!("Could not read {file_path}: {e}. Nothing was deleted.")),
+        };
         if let Err(e) = std::fs::remove_file(&absolute) {
             return ToolResult::fail(format!("Could not delete {file_path}: {e}"));
         }
         self.read_state.lock().unwrap_or_else(|e| e.into_inner()).remove(&absolute);
         let relative = self.relative(&absolute);
-        ToolResult::ok(format!("Deleted {relative}. The deletion can be undone from the chat.")).changed(&relative, &old, "", false)
+        match old {
+            Some(old) => ToolResult::ok(format!("Deleted {relative}. The deletion can be undone from the chat.")).changed(&relative, &old, "", false),
+            // Undo works on text: without the original bytes it would bring back an empty file, so it is not offered.
+            None => ToolResult::ok(format!("Deleted {relative}. It was not UTF-8 text, so this deletion cannot be undone from the chat.")).at(&relative),
+        }
     }
 
     /// The change a write or edit call would make, without touching the disk, for the approval card's diff.
@@ -589,7 +611,7 @@ impl Executor {
         let absolute = self.resolve(&text_param(p, &["file_path", "path"])).ok()?;
         let relative = self.relative(&absolute);
         let exists = absolute.is_file();
-        let old = if exists { std::fs::read_to_string(&absolute).unwrap_or_default() } else { String::new() };
+        let old = if exists { self.read_for_change(&absolute).ok()? } else { String::new() };
         match call.name.as_str() {
             "write_file" => {
                 let content = p["content"].as_str()?;
@@ -803,14 +825,18 @@ impl Executor {
 
     // ===== Shell =====
 
+    pub fn approve_critical(&self, command: &str) {
+        self.critical_approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(command.to_string());
+    }
+
     async fn run_terminal(&self, p: &Value, cancel: &CancellationToken) -> ToolResult {
         let command = p["command"].as_str().map(str::trim).unwrap_or("");
         if command.is_empty() {
             return ToolResult::fail("command is required.");
         }
         let assessment = assess_command(command);
-        if assessment.decision == Decision::Deny {
-            return ToolResult::fail(format!("Command refused for safety: {}", assessment.reason.unwrap_or_default()));
+        if assessment.critical && !self.critical_approvals.lock().unwrap_or_else(|e| e.into_inner()).remove(command) {
+            return ToolResult::fail(format!("Command refused for safety, the user has not approved it: {}", assessment.reason.unwrap_or_default()));
         }
         let cwd = match self.resolve(p["cwd"].as_str().map(str::trim).filter(|c| !c.is_empty()).unwrap_or(".")) {
             Ok(c) => c,
@@ -1203,7 +1229,12 @@ mod tests {
         assert!(ok.success && ok.output.contains("marker.txt"), "{:?}", ok);
         let failed = run(&e, "run_terminal", json!({ "command": "exit 4" })).await;
         assert!(!failed.success && failed.error.unwrap().contains("[Exit code: 4]"));
-        assert!(run(&e, "run_terminal", json!({ "command": "sudo rm -rf /" })).await.error.unwrap().contains("refused for safety"));
+        // Critical (by its words only): runs once per approval, never without one.
+        let critical = json!({ "command": "echo sudo" });
+        assert!(run(&e, "run_terminal", critical.clone()).await.error.unwrap().contains("refused for safety"));
+        e.approve_critical("echo sudo");
+        assert!(run(&e, "run_terminal", critical.clone()).await.success);
+        assert!(!run(&e, "run_terminal", critical).await.success);
         assert!(run(&e, "run_terminal", json!({})).await.error.unwrap().contains("command is required"));
         let silent = run(&e, "run_terminal", json!({ "command": if cfg!(windows) { "$null" } else { "true" } })).await;
         assert_eq!(silent.output, "(no output)");
@@ -1221,6 +1252,25 @@ mod tests {
         assert_eq!(format_todos(&[]), "(todo list is empty)");
         let two = run(&e, "todo_write", json!({ "todos": [{ "content": "a", "status": "in_progress" }, { "content": "b", "status": "in_progress" }] })).await;
         assert!(two.output.contains("keep exactly one task in_progress"));
+    }
+
+    #[tokio::test]
+    async fn files_that_are_not_utf8_are_never_rewritten() {
+        let (e, root) = executor("encoding");
+        // "țară, bună" in Windows-1250.
+        let original = b"\xfear\xe3, bun\xe3\nend\n";
+        std::fs::write(root.join("old.txt"), original).unwrap();
+        assert!(run(&e, "read_file", json!({ "file_path": "old.txt" })).await.success);
+        for (tool, parameters) in [
+            ("write_file", json!({ "file_path": "old.txt", "content": "more", "append": true })),
+            ("write_file", json!({ "file_path": "old.txt", "content": "new" })),
+            ("edit_file", json!({ "file_path": "old.txt", "old_string": "end", "new_string": "END" })),
+        ] {
+            assert!(run(&e, tool, parameters).await.error.unwrap().contains("not UTF-8"), "{tool}");
+            assert_eq!(std::fs::read(root.join("old.txt")).unwrap(), original);
+        }
+        let gone = run(&e, "delete_file", json!({ "file_path": "old.txt" })).await;
+        assert!(gone.success && gone.change.is_none() && gone.output.contains("cannot be undone"));
     }
 
     #[tokio::test]
